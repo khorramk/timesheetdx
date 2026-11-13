@@ -1,0 +1,23 @@
+{
+  "name": "daylight-windows",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Daylight multi-tenant staff workspace for Windows",
+  "main": "electron/main.cjs",
+  "scripts": {
+    "start": "electron .",
+    "build:win": "electron-builder --win nsis"
+  },
+  "devDependencies": {
+    "electron": "^45.3.1",
+    "electron-builder": "^26.0.12"
+  },
+  "build": {
+    "appId": "com.daylight.staffworkspace",
+    "productName": "Daylight",
+    "directories": { "output": "dist" },
+    "files": ["electron/**/*", "index.html", "login.html", "attendance.html", "timesheet.html", "leave.html", "toil.html", "remote-work.html", "reports.html", "settings.html", "company.html", "register.html", "platform.html", "app-usage.html"],
+    "win": { "target": ["nsis"], "artifactName": "Daylight-Setup-${version}.${ext}" },
+    "nsis": { "oneClick": false, "allowToChangeInstallationDirectory": true, "createDesktopShortcut": true, "createStartMenuShortcut": true }
+  }
+}
