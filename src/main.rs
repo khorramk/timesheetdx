@@ -1,38 +1,56 @@
+﻿use aes_gcm::{
+    aead::Aead,
+    Aes256Gcm, KeyInit, Nonce,
+};
 use async_trait::async_trait;
 use axum::body::Bytes;
 use axum::{
     extract::{FromRef, FromRequestParts, Path, Query, State},
     http::{request::Parts, HeaderMap, StatusCode},
     response::{IntoResponse, Response},
-    routing::{get, patch, post},
+    routing::{delete, get, patch, post, put},
     Json, Router,
 };
+use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
 use bcrypt::{hash, verify, DEFAULT_COST};
 use chrono::{DateTime, Datelike, Duration, NaiveDate, Utc};
 use hmac::{Hmac, Mac};
 use jsonwebtoken::{decode, encode, DecodingKey, EncodingKey, Header, Validation};
+use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use sqlx::{postgres::PgPoolOptions, PgPool, Row};
-use std::{env, net::SocketAddr, time::Duration as StdDuration};
+use sqlx::{migrate::Migrator, postgres::PgPoolOptions, PgPool, Row};
+use std::{collections::HashMap, env, net::SocketAddr, sync::Arc, time::Duration as StdDuration};
 use thiserror::Error;
+use tokio::sync::RwLock;
 use tower_http::{cors::CorsLayer, trace::TraceLayer};
 use uuid::Uuid;
 
+static CONTROL_MIGRATOR: Migrator = sqlx::migrate!("./migrations_control");
+static TENANT_MIGRATOR: Migrator = sqlx::migrate!("./migrations");
+
 #[derive(Clone)]
 struct AppState {
-    db: PgPool,
+    control: PgPool,
+    shared: PgPool,
     jwt_secret: String,
+    enc_key: [u8; 32],
+    tenant_pools: Arc<RwLock<HashMap<Uuid, PgPool>>>,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Serialize, Deserialize, Clone)]
 struct Claims {
     sub: String,
     email: String,
     role: String,
     exp: usize,
+    #[serde(default)]
+    company_id: Option<Uuid>,
+    #[serde(default)]
+    tenant: Option<String>,
 }
+
 #[derive(Clone, Debug)]
 struct User {
     id: Uuid,
@@ -41,6 +59,12 @@ struct User {
     role: String,
     full_name: String,
     manager_id: Option<Uuid>,
+}
+
+#[derive(Clone, Debug)]
+struct TenantCtx {
+    user: User,
+    db: PgPool,
 }
 
 #[derive(Debug, Error)]
@@ -119,6 +143,115 @@ fn ok(value: impl Serialize) -> Json<Value> {
 fn is_company_admin(role: &str) -> bool {
     role == "CompanyAdmin" || role == "Administrator"
 }
+fn normalize_email(email: &str) -> String {
+    email.trim().to_lowercase()
+}
+fn derive_enc_key(raw: &str) -> Result<[u8; 32], ApiError> {
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return Err(ApiError::Internal("TENANT_DB_ENCRYPTION_KEY is required.".into()));
+    }
+    if let Ok(bytes) = B64.decode(raw) {
+        if bytes.len() == 32 {
+            let mut out = [0u8; 32];
+            out.copy_from_slice(&bytes);
+            return Ok(out);
+        }
+    }
+    if let Ok(bytes) = hex::decode(raw) {
+        if bytes.len() == 32 {
+            let mut out = [0u8; 32];
+            out.copy_from_slice(&bytes);
+            return Ok(out);
+        }
+    }
+    let digest = Sha256::digest(raw.as_bytes());
+    let mut out = [0u8; 32];
+    out.copy_from_slice(&digest);
+    Ok(out)
+}
+fn encrypt_url(key: &[u8; 32], plaintext: &str) -> Result<String, ApiError> {
+    let cipher = <aes_gcm::Aes256Gcm as aes_gcm::KeyInit>::new_from_slice(key).map_err(|e| ApiError::Internal(e.to_string()))?;
+    let mut nonce_bytes = [0u8; 12];
+    rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut nonce_bytes);
+    let nonce = aes_gcm::Nonce::from_slice(&nonce_bytes);
+    let ct = cipher
+        .encrypt(nonce, plaintext.as_bytes())
+        .map_err(|_| ApiError::Internal("Failed to encrypt database URL.".into()))?;
+    let mut out = Vec::with_capacity(12 + ct.len());
+    out.extend_from_slice(&nonce_bytes);
+    out.extend_from_slice(&ct);
+    Ok(B64.encode(out))
+}
+fn decrypt_url(key: &[u8; 32], encoded: &str) -> Result<String, ApiError> {
+    let data = B64.decode(encoded).map_err(|_| ApiError::Internal("Stored database configuration is invalid.".into()))?;
+    if data.len() < 13 {
+        return Err(ApiError::Internal("Stored database configuration is invalid.".into()));
+    }
+    let (nonce_bytes, ct) = data.split_at(12);
+    let cipher = <aes_gcm::Aes256Gcm as aes_gcm::KeyInit>::new_from_slice(key).map_err(|e| ApiError::Internal(e.to_string()))?;
+    let nonce = aes_gcm::Nonce::from_slice(nonce_bytes);
+    let pt = cipher
+        .decrypt(nonce, ct)
+        .map_err(|_| ApiError::Internal("Stored database configuration could not be decrypted.".into()))?;
+    String::from_utf8(pt).map_err(|_| ApiError::Internal("Stored database configuration is invalid.".into()))
+}
+fn mask_db_url(url: &str) -> (Option<String>, Option<String>, Option<String>) {
+    let without_scheme = url.split("://").nth(1).unwrap_or(url);
+    let (userinfo_host, db) = if let Some((l, r)) = without_scheme.rsplit_once('/') {
+        (l, Some(r.split('?').next().unwrap_or(r).to_string()))
+    } else {
+        (without_scheme, None)
+    };
+    let (user, host) = if let Some((u, h)) = userinfo_host.rsplit_once('@') {
+        let uname = u.split(':').next().unwrap_or(u);
+        (Some(uname.to_string()), Some(h.split('?').next().unwrap_or(h).to_string()))
+    } else {
+        (None, Some(userinfo_host.split('?').next().unwrap_or(userinfo_host).to_string()))
+    };
+    (host, db.filter(|s| !s.is_empty()), user.filter(|s| !s.is_empty()))
+}
+impl AppState {
+    async fn tenant_db(&self, company_id: Uuid) -> Result<PgPool, ApiError> {
+        let row = sqlx::query("SELECT status, encrypted_database_url FROM tenant_db_configs WHERE company_id=$1")
+            .bind(company_id)
+            .fetch_optional(&self.control)
+            .await?;
+        if let Some(r) = row {
+            let status: String = r.get("status");
+            if status == "external_active" {
+                if let Some(enc) = r.get::<Option<String>, _>("encrypted_database_url") {
+                    if let Some(pool) = self.tenant_pools.read().await.get(&company_id).cloned() {
+                        return Ok(pool);
+                    }
+                    let url = decrypt_url(&self.enc_key, &enc)?;
+                    let pool = PgPoolOptions::new()
+                        .max_connections(5)
+                        .acquire_timeout(StdDuration::from_secs(10))
+                        .connect(&url)
+                        .await
+                        .map_err(|_| ApiError::Internal("Tenant database is unavailable.".into()))?;
+                    self.tenant_pools.write().await.insert(company_id, pool.clone());
+                    return Ok(pool);
+                }
+            }
+        }
+        Ok(self.shared.clone())
+    }
+    async fn invalidate_tenant_pool(&self, company_id: Uuid) {
+        self.tenant_pools.write().await.remove(&company_id);
+    }
+    async fn company_access_allowed(&self, company_id: Uuid) -> Result<bool, ApiError> {
+        let allowed: bool = sqlx::query_scalar("SELECT c.status='active' AND (c.subscription_status IN ('active','licensed') AND (EXISTS(SELECT 1 FROM subscriptions s WHERE s.company_id=c.id AND s.status='active') OR EXISTS(SELECT 1 FROM company_licenses l WHERE l.activated_company_id=c.id AND l.revoked_at IS NULL AND (l.expires_at IS NULL OR l.expires_at>now()))) OR (c.subscription_status='trialing' AND c.trial_ends_at>now())) FROM companies c WHERE c.id=$1")
+            .bind(company_id).fetch_one(&self.control).await?;
+        Ok(allowed)
+    }
+}
+async fn upsert_login_directory(db: &PgPool, email: &str, company_id: Uuid, user_id: Uuid, is_platform_owner: bool) -> Result<(), ApiError> {
+    sqlx::query("INSERT INTO login_directory(email_normalized,company_id,user_id,is_platform_owner) VALUES($1,$2,$3,$4) ON CONFLICT(email_normalized) DO UPDATE SET company_id=EXCLUDED.company_id,user_id=EXCLUDED.user_id,is_platform_owner=EXCLUDED.is_platform_owner,updated_at=now()")
+        .bind(normalize_email(email)).bind(company_id).bind(user_id).bind(is_platform_owner).execute(db).await?;
+    Ok(())
+}
 
 #[async_trait]
 impl<S> FromRequestParts<S> for User
@@ -144,8 +277,18 @@ where
         )
         .map_err(|_| ApiError::unauthorized())?;
         let id = Uuid::parse_str(&data.claims.sub).map_err(|_| ApiError::unauthorized())?;
-        let row=sqlx::query("SELECT u.id,u.company_id,u.email,u.full_name,u.manager_id,r.name AS role FROM users u JOIN roles r ON r.id=u.role_id WHERE u.id=$1 AND u.is_active=true")
-            .bind(id).fetch_optional(&app.db).await?.ok_or_else(ApiError::unauthorized)?;
+        let company_id = data.claims.company_id.unwrap_or_else(Uuid::nil);
+        let path = parts.uri.path().to_string();
+        let user_db = if data.claims.role == "PlatformOwner" || company_id.is_nil() {
+            app.shared.clone()
+        } else {
+            app.tenant_db(company_id).await.unwrap_or_else(|_| app.shared.clone())
+        };
+        let row = sqlx::query("SELECT u.id,u.company_id,u.email,u.full_name,u.manager_id,r.name AS role FROM users u JOIN roles r ON r.id=u.role_id WHERE u.id=$1 AND u.is_active=true")
+            .bind(id)
+            .fetch_optional(&user_db)
+            .await?
+            .ok_or_else(ApiError::unauthorized)?;
         let user = User {
             id: row.try_get("id")?,
             company_id: row.try_get("company_id")?,
@@ -154,20 +297,38 @@ where
             manager_id: row.try_get("manager_id")?,
             role: row.try_get("role")?,
         };
-        let path = parts.uri.path();
         if user.role != "PlatformOwner"
             && !path.starts_with("/v1/billing/")
             && path != "/v1/licenses/redeem"
             && path != "/v1/auth/me"
             && !path.starts_with("/v1/company/")
         {
-            let allowed: bool = sqlx::query_scalar("SELECT c.status='active' AND (c.subscription_status IN ('active','licensed') AND (EXISTS(SELECT 1 FROM subscriptions s WHERE s.company_id=c.id AND s.status='active') OR EXISTS(SELECT 1 FROM company_licenses l WHERE l.activated_company_id=c.id AND l.revoked_at IS NULL AND (l.expires_at IS NULL OR l.expires_at>now()))) OR (c.subscription_status='trialing' AND c.trial_ends_at>now())) FROM companies c WHERE c.id=$1")
-                .bind(user.company_id).fetch_one(&app.db).await?;
-            if !allowed {
+            if !app.company_access_allowed(user.company_id).await.unwrap_or(false) {
                 return Err(ApiError::forbidden());
             }
         }
         Ok(user)
+    }
+}
+
+#[async_trait]
+impl<S> FromRequestParts<S> for TenantCtx
+where
+    AppState: FromRef<S>,
+    S: Send + Sync,
+{
+    type Rejection = ApiError;
+    async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self, Self::Rejection> {
+        let State(app) = State::<AppState>::from_request_parts(parts, state)
+            .await
+            .map_err(|_| ApiError::unauthorized())?;
+        let user = User::from_request_parts(parts, state).await?;
+        let db = if user.role == "PlatformOwner" {
+            app.shared.clone()
+        } else {
+            app.tenant_db(user.company_id).await?
+        };
+        Ok(TenantCtx { user, db })
     }
 }
 
@@ -177,31 +338,66 @@ struct Login {
     password: String,
 }
 async fn login(State(s): State<AppState>, Json(body): Json<Login>) -> ApiResult {
-    let row=sqlx::query("SELECT u.id,u.company_id,u.email,u.password_hash,u.full_name,r.name AS role FROM users u JOIN roles r ON r.id=u.role_id WHERE lower(u.email)=lower($1) AND u.is_active=true")
-        .bind(body.email.trim()).fetch_optional(&s.db).await?.ok_or_else(ApiError::unauthorized)?;
+    let email = normalize_email(&body.email);
+    let dir = sqlx::query("SELECT company_id, user_id, is_platform_owner FROM login_directory WHERE email_normalized=$1")
+        .bind(&email)
+        .fetch_optional(&s.control)
+        .await?;
+    let (_company_id_hint, user_id, tenant_db, _is_platform_owner): (Uuid, Option<Uuid>, PgPool, bool) = if let Some(r) = dir {
+        let cid: Uuid = r.try_get("company_id")?;
+        let uid: Uuid = r.try_get("user_id")?;
+        let is_po: bool = r.try_get("is_platform_owner")?;
+        let db = if is_po { s.shared.clone() } else { s.tenant_db(cid).await? };
+        (cid, Some(uid), db, is_po)
+    } else {
+        // fallback for environments not yet backfilled
+        (Uuid::nil(), None, s.shared.clone(), false)
+    };
+    let row = if let Some(uid) = user_id {
+        sqlx::query("SELECT u.id,u.company_id,u.email,u.password_hash,u.full_name,r.name AS role FROM users u JOIN roles r ON r.id=u.role_id WHERE u.id=$1 AND u.is_active=true")
+            .bind(uid).fetch_optional(&tenant_db).await?
+    } else {
+        sqlx::query("SELECT u.id,u.company_id,u.email,u.password_hash,u.full_name,r.name AS role FROM users u JOIN roles r ON r.id=u.role_id WHERE lower(u.email)=lower($1) AND u.is_active=true")
+            .bind(&email).fetch_optional(&tenant_db).await?
+    }.ok_or_else(ApiError::unauthorized)?;
     let stored: String = row.try_get("password_hash")?;
     if !verify(&body.password, &stored).unwrap_or(false) {
         return Err(ApiError::unauthorized());
     }
     let id: Uuid = row.try_get("id")?;
     let company_id: Uuid = row.try_get("company_id")?;
-    let email: String = row.try_get("email")?;
+    let email_out: String = row.try_get("email")?;
     let name: String = row.try_get("full_name")?;
     let role: String = row.try_get("role")?;
+    if role != "PlatformOwner" {
+        // ensure directory exists/synced for future logins
+        let _ = upsert_login_directory(&s.control, &email_out, company_id, id, false).await;
+        if !s.company_access_allowed(company_id).await.unwrap_or(false) && role != "PlatformOwner" {
+            // allow auth/me/billing paths to handle? login still issues token; gating happens on requests except whitelisted
+        }
+    } else {
+        let _ = upsert_login_directory(&s.control, &email_out, company_id, id, true).await;
+    }
     let exp = (Utc::now() + Duration::hours(24)).timestamp() as usize;
+    let tenant_mode = if role == "PlatformOwner" { "control".to_string() } else {
+        let status: Option<String> = sqlx::query_scalar("SELECT status FROM tenant_db_configs WHERE company_id=$1").bind(company_id).fetch_optional(&s.control).await?;
+        if status.as_deref() == Some("external_active") { "external".into() } else { "shared".into() }
+    };
     let token = encode(
         &Header::default(),
         &Claims {
             sub: id.to_string(),
-            email: email.clone(),
+            email: email_out.clone(),
             role: role.clone(),
             exp,
+            company_id: Some(company_id),
+            tenant: Some(tenant_mode),
         },
         &EncodingKey::from_secret(s.jwt_secret.as_bytes()),
     )
     .map_err(|e| ApiError::Internal(e.to_string()))?;
     Ok(ok(
-        json!({"access_token":token,"token_type":"Bearer","expires_in":86400,"user":{"id":id,"company_id":company_id,"email":email,"full_name":name,"role":role}}),
+        json!({"access_token":token,"token_type":"Bearer","expires_in":86400,"user":{"id":id,"company_id":company_id,"email":email_out,"full_name":name,"role":role}}),
     ))
 }
 async fn me(user: User) -> Json<Value> {
@@ -212,7 +408,7 @@ async fn me(user: User) -> Json<Value> {
 
 async fn active(State(s): State<AppState>, u: User) -> ApiResult {
     let row=sqlx::query("SELECT a.id,a.check_in,a.location,b.id AS break_id,b.started_at AS break_started_at FROM attendance a LEFT JOIN breaks b ON b.attendance_id=a.id AND b.ended_at IS NULL WHERE a.user_id=$1 AND a.check_out IS NULL")
-  .bind(u.id).fetch_optional(&s.db).await?;
+  .bind(u.id).fetch_optional(&s.shared).await?;
     if let Some(r) = row {
         let break_id: Option<Uuid> = r.try_get("break_id")?;
         let break_started: Option<DateTime<Utc>> = r.try_get("break_started_at")?;
@@ -238,13 +434,13 @@ async fn check_in(
         notes: None,
         location: None,
     });
-    let r=sqlx::query("INSERT INTO attendance(company_id,user_id,notes,location) VALUES($1,$2,$3,$4) RETURNING id,check_in,location").bind(u.company_id).bind(u.id).bind(b.notes).bind(b.location.unwrap_or_else(||"Office".into())).fetch_one(&s.db).await.map_err(|e|match e{sqlx::Error::Database(ref d) if d.code().as_deref()==Some("23505")=>ApiError::conflict("ACTIVE_CHECKIN_EXISTS","User already has an active check-in session."),other=>ApiError::Database(other)})?;
+    let r=sqlx::query("INSERT INTO attendance(company_id,user_id,notes,location) VALUES($1,$2,$3,$4) RETURNING id,check_in,location").bind(u.company_id).bind(u.id).bind(b.notes).bind(b.location.unwrap_or_else(||"Office".into())).fetch_one(&s.shared).await.map_err(|e|match e{sqlx::Error::Database(ref d) if d.code().as_deref()==Some("23505")=>ApiError::conflict("ACTIVE_CHECKIN_EXISTS","User already has an active check-in session."),other=>ApiError::Database(other)})?;
     Ok(ok(
         json!({"attendance_id":r.try_get::<Uuid,_>("id")?,"check_in":r.try_get::<DateTime<Utc>,_>("check_in")?,"status":"Active","location":r.try_get::<String,_>("location")?}),
     ))
 }
 async fn check_out(State(s): State<AppState>, u: User) -> ApiResult {
-    let mut tx = s.db.begin().await?;
+    let mut tx = s.shared.begin().await?;
     let row = sqlx::query(
         "SELECT id,check_in FROM attendance WHERE user_id=$1 AND check_out IS NULL FOR UPDATE",
     )
@@ -290,7 +486,7 @@ async fn attendance_history(
         return Err(ApiError::bad("end_date must be on or after start_date."));
     }
     let rows=sqlx::query("SELECT a.id,a.check_in,a.check_out,a.location,COALESCE(SUM(EXTRACT(EPOCH FROM (COALESCE(b.ended_at,CASE WHEN a.check_out IS NULL THEN now() ELSE a.check_out END)-b.started_at))/3600),0)::float8 AS break_hours FROM attendance a LEFT JOIN breaks b ON b.attendance_id=a.id WHERE a.user_id=$1 AND a.check_in >= $2::date AND a.check_in < ($3::date + 1) GROUP BY a.id ORDER BY a.check_in DESC")
-  .bind(u.id).bind(start).bind(end).fetch_all(&s.db).await?;
+  .bind(u.id).bind(start).bind(end).fetch_all(&s.shared).await?;
     let data:Vec<Value>=rows.into_iter().map(|r|{let ci:DateTime<Utc>=r.get("check_in");let co:Option<DateTime<Utc>>=r.get("check_out");let br:f64=r.get("break_hours");json!({"id":r.get::<Uuid,_>("id"),"check_in":ci,"check_out":co,"location":r.get::<String,_>("location"),"gross_hours":round2(co.map(|x|(x-ci).num_seconds() as f64/3600.0).unwrap_or((Utc::now()-ci).num_seconds() as f64/3600.0)),"break_hours":round2(br),"net_hours":round2((co.map(|x|(x-ci).num_seconds() as f64/3600.0).unwrap_or((Utc::now()-ci).num_seconds() as f64/3600.0)-br).max(0.0))})}).collect();
     Ok(ok(data))
 }
@@ -299,7 +495,7 @@ async fn break_start(State(s): State<AppState>, u: User) -> ApiResult {
         "SELECT id FROM attendance WHERE user_id=$1 AND check_out IS NULL",
     )
     .bind(u.id)
-    .fetch_optional(&s.db)
+    .fetch_optional(&s.shared)
     .await?
     .ok_or_else(|| ApiError::conflict("NO_ACTIVE_CHECKIN", "Check in before starting a break."))?;
     let r = sqlx::query(
@@ -307,7 +503,7 @@ async fn break_start(State(s): State<AppState>, u: User) -> ApiResult {
     )
     .bind(u.company_id)
     .bind(att)
-    .fetch_one(&s.db)
+    .fetch_one(&s.shared)
     .await
     .map_err(|e| match e {
         sqlx::Error::Database(ref d) if d.code().as_deref() == Some("23505") => {
@@ -320,7 +516,7 @@ async fn break_start(State(s): State<AppState>, u: User) -> ApiResult {
     ))
 }
 async fn break_end(State(s): State<AppState>, u: User) -> ApiResult {
-    let r=sqlx::query("UPDATE breaks b SET ended_at=now() FROM attendance a WHERE b.attendance_id=a.id AND a.user_id=$1 AND a.check_out IS NULL AND b.ended_at IS NULL RETURNING b.id,b.started_at,b.ended_at").bind(u.id).fetch_optional(&s.db).await?.ok_or_else(||ApiError::conflict("NO_ACTIVE_BREAK","There is no active break to end."))?;
+    let r=sqlx::query("UPDATE breaks b SET ended_at=now() FROM attendance a WHERE b.attendance_id=a.id AND a.user_id=$1 AND a.check_out IS NULL AND b.ended_at IS NULL RETURNING b.id,b.started_at,b.ended_at").bind(u.id).fetch_optional(&s.shared).await?.ok_or_else(||ApiError::conflict("NO_ACTIVE_BREAK","There is no active break to end."))?;
     let start: DateTime<Utc> = r.try_get("started_at")?;
     let end: DateTime<Utc> = r.try_get("ended_at")?;
     Ok(ok(
@@ -341,7 +537,7 @@ async fn timesheets(State(s): State<AppState>, u: User, Query(q): Query<DateRang
     if end < start {
         return Err(ApiError::bad("end_date must be on or after start_date."));
     }
-    let rows=sqlx::query("SELECT id,period_start,period_end,total_gross_hours,total_break_hours,total_net_hours,overtime_hours,approval_status,submitted_at,decided_at,decision_comments FROM timesheets WHERE user_id=$1 AND period_start<=$3 AND period_end>=$2 ORDER BY period_start DESC").bind(u.id).bind(start).bind(end).fetch_all(&s.db).await?;
+    let rows=sqlx::query("SELECT id,period_start,period_end,total_gross_hours,total_break_hours,total_net_hours,overtime_hours,approval_status,submitted_at,decided_at,decision_comments FROM timesheets WHERE user_id=$1 AND period_start<=$3 AND period_end>=$2 ORDER BY period_start DESC").bind(u.id).bind(start).bind(end).fetch_all(&s.shared).await?;
     Ok(ok(rows.into_iter().map(|r|json!({"id":r.get::<Uuid,_>("id"),"period_start":r.get::<NaiveDate,_>("period_start"),"period_end":r.get::<NaiveDate,_>("period_end"),"total_gross_hours":r.get::<f64,_>("total_gross_hours"),"total_break_hours":r.get::<f64,_>("total_break_hours"),"total_net_hours":r.get::<f64,_>("total_net_hours"),"overtime_hours":r.get::<f64,_>("overtime_hours"),"status":r.get::<String,_>("approval_status"),"submitted_at":r.get::<Option<DateTime<Utc>>,_>("submitted_at"),"decided_at":r.get::<Option<DateTime<Utc>>,_>("decided_at"),"comments":r.get::<Option<String>,_>("decision_comments")})).collect::<Vec<_>>()))
 }
 #[derive(Deserialize)]
@@ -355,8 +551,8 @@ async fn create_timesheet(State(s): State<AppState>, u: User, Json(p): Json<Peri
             "period_end must be on or after period_start.",
         ));
     }
-    let standard: f64 = setting_f64(&s.db, u.company_id, "standard_week_hours", 37.5).await?;
-    let mut tx = s.db.begin().await?;
+    let standard: f64 = setting_f64(&s.shared, u.company_id, "standard_week_hours", 37.5).await?;
+    let mut tx = s.shared.begin().await?;
     let totals=sqlx::query("WITH shifts AS (SELECT date_trunc('week',a.check_in)::date AS week_start,EXTRACT(EPOCH FROM(a.check_out-a.check_in))/3600 AS gross,COALESCE(b.h,0) AS breaks FROM attendance a LEFT JOIN LATERAL (SELECT SUM(EXTRACT(EPOCH FROM(COALESCE(x.ended_at,a.check_out)-x.started_at))/3600) h FROM breaks x WHERE x.attendance_id=a.id) b ON true WHERE a.user_id=$1 AND a.check_out IS NOT NULL AND a.check_in >= $2::date AND a.check_in < ($3::date+1)),weekly AS (SELECT week_start,SUM(gross-breaks) AS net FROM shifts GROUP BY week_start) SELECT COALESCE((SELECT SUM(gross) FROM shifts),0)::float8 AS gross,COALESCE((SELECT SUM(breaks) FROM shifts),0)::float8 AS breaks,COALESCE((SELECT SUM(GREATEST(net,0)) FROM weekly),0)::float8 AS net,COALESCE((SELECT SUM(GREATEST(net-$4,0)) FROM weekly),0)::float8 AS overtime").bind(u.id).bind(p.period_start).bind(p.period_end).bind(standard).fetch_one(&mut *tx).await?;
     let gross: f64 = totals.try_get("gross")?;
     let breaks: f64 = totals.try_get("breaks")?;
@@ -369,7 +565,7 @@ async fn create_timesheet(State(s): State<AppState>, u: User, Json(p): Json<Peri
     ))
 }
 async fn submit_timesheet(State(s): State<AppState>, u: User, Path(id): Path<Uuid>) -> ApiResult {
-    let r=sqlx::query("UPDATE timesheets SET approval_status='Pending',submitted_at=now(),updated_at=now() WHERE id=$1 AND user_id=$2 AND approval_status IN ('Draft','Rejected') RETURNING id,approval_status,submitted_at").bind(id).bind(u.id).fetch_optional(&s.db).await?.ok_or_else(||ApiError::not_found("Draft timesheet not found or it cannot be submitted."))?;
+    let r=sqlx::query("UPDATE timesheets SET approval_status='Pending',submitted_at=now(),updated_at=now() WHERE id=$1 AND user_id=$2 AND approval_status IN ('Draft','Rejected') RETURNING id,approval_status,submitted_at").bind(id).bind(u.id).fetch_optional(&s.shared).await?.ok_or_else(||ApiError::not_found("Draft timesheet not found or it cannot be submitted."))?;
     Ok(ok(
         json!({"id":r.try_get::<Uuid,_>("id")?,"status":r.try_get::<String,_>("approval_status")?,"submitted_at":r.try_get::<DateTime<Utc>,_>("submitted_at")?}),
     ))
@@ -387,17 +583,17 @@ async fn timesheet_decision(
 ) -> ApiResult {
     let target = sqlx::query_scalar::<_, Uuid>("SELECT user_id FROM timesheets WHERE id=$1")
         .bind(id)
-        .fetch_optional(&s.db)
+        .fetch_optional(&s.shared)
         .await?
         .ok_or_else(|| ApiError::not_found("Timesheet not found."))?;
-    ensure_review_access(&s.db, &u, target).await?;
+    ensure_review_access(&s.shared, &u, target).await?;
     if target == u.id {
         return Err(ApiError::forbidden());
     }
     if !["Approved", "Rejected"].contains(&d.status.as_str()) {
         return Err(ApiError::bad("status must be Approved or Rejected."));
     }
-    let mut tx = s.db.begin().await?;
+    let mut tx = s.shared.begin().await?;
     let r=sqlx::query("UPDATE timesheets SET approval_status=$2,decided_at=now(),decided_by=$3,decision_comments=$4,updated_at=now() WHERE id=$1 AND approval_status='Pending' RETURNING id,user_id,approval_status").bind(id).bind(&d.status).bind(u.id).bind(&d.comments).fetch_optional(&mut *tx).await?.ok_or_else(||ApiError::conflict("INVALID_STATE","Only pending timesheets can be decided."))?;
     let owner: Uuid = r.try_get("user_id")?;
     notify(
@@ -427,7 +623,7 @@ async fn leave_balances(
     Query(q): Query<YearQuery>,
 ) -> ApiResult {
     let year = q.year.unwrap_or(Utc::now().year());
-    let rows=sqlx::query("SELECT lt.id AS leave_type_id,lt.name,lt.unit,COALESCE(lb.entitlement,0)::float8 entitlement,COALESCE(lb.carry_over,0)::float8 carry_over,COALESCE(lb.taken,0)::float8 taken,COALESCE(lb.pending,0)::float8 pending,(COALESCE(lb.entitlement,0)+COALESCE(lb.carry_over,0)-COALESCE(lb.taken,0))::float8 remaining FROM leave_types lt LEFT JOIN leave_balances lb ON lb.leave_type_id=lt.id AND lb.user_id=$1 AND lb.year=$2 WHERE lt.enabled=true ORDER BY lt.name").bind(u.id).bind(year).fetch_all(&s.db).await?;
+    let rows=sqlx::query("SELECT lt.id AS leave_type_id,lt.name,lt.unit,COALESCE(lb.entitlement,0)::float8 entitlement,COALESCE(lb.carry_over,0)::float8 carry_over,COALESCE(lb.taken,0)::float8 taken,COALESCE(lb.pending,0)::float8 pending,(COALESCE(lb.entitlement,0)+COALESCE(lb.carry_over,0)-COALESCE(lb.taken,0))::float8 remaining FROM leave_types lt LEFT JOIN leave_balances lb ON lb.leave_type_id=lt.id AND lb.user_id=$1 AND lb.year=$2 WHERE lt.enabled=true ORDER BY lt.name").bind(u.id).bind(year).fetch_all(&s.shared).await?;
     Ok(ok(rows.into_iter().map(|r|json!({"leave_type_id":r.get::<Uuid,_>("leave_type_id"),"name":r.get::<String,_>("name"),"unit":r.get::<String,_>("unit"),"entitlement":r.get::<f64,_>("entitlement"),"carry_over":r.get::<f64,_>("carry_over"),"taken":r.get::<f64,_>("taken"),"pending":r.get::<f64,_>("pending"),"remaining":r.get::<f64,_>("remaining")})).collect::<Vec<_>>()))
 }
 #[derive(Deserialize)]
@@ -455,14 +651,14 @@ async fn create_leave(
     }
     let kind = sqlx::query("SELECT name,unit FROM leave_types WHERE id=$1 AND enabled=true")
         .bind(b.leave_type_id)
-        .fetch_optional(&s.db)
+        .fetch_optional(&s.shared)
         .await?
         .ok_or_else(|| ApiError::bad("Unknown leave_type_id."))?;
     let name: String = kind.try_get("name")?;
     let days = if b.is_half_day.unwrap_or(false) {
         0.5
     } else {
-        count_working_days(&s.db, u.company_id, b.start_date, b.end_date).await?
+        count_working_days(&s.shared, u.company_id, b.start_date, b.end_date).await?
     };
     if days <= 0.0 {
         return Err(ApiError::bad(
@@ -470,7 +666,7 @@ async fn create_leave(
         ));
     }
     let year = b.start_date.year();
-    let mut tx = s.db.begin().await?;
+    let mut tx = s.shared.begin().await?;
     if name == "Annual leave" {
         sqlx::query("SELECT id FROM users WHERE id=$1 FOR UPDATE")
             .bind(u.id)
@@ -515,11 +711,11 @@ async fn create_leave(
     ))
 }
 async fn list_leave(State(s): State<AppState>, u: User) -> ApiResult {
-    let rows=sqlx::query("SELECT lr.id,lt.name AS leave_type,lr.start_date,lr.end_date,lr.is_half_day,lr.total_days,lr.reason,lr.status,lr.submitted_at,lr.decision_comments FROM leave_requests lr JOIN leave_types lt ON lt.id=lr.leave_type_id WHERE lr.user_id=$1 ORDER BY lr.start_date DESC").bind(u.id).fetch_all(&s.db).await?;
+    let rows=sqlx::query("SELECT lr.id,lt.name AS leave_type,lr.start_date,lr.end_date,lr.is_half_day,lr.total_days,lr.reason,lr.status,lr.submitted_at,lr.decision_comments FROM leave_requests lr JOIN leave_types lt ON lt.id=lr.leave_type_id WHERE lr.user_id=$1 ORDER BY lr.start_date DESC").bind(u.id).fetch_all(&s.shared).await?;
     Ok(ok(rows.into_iter().map(|r|json!({"id":r.get::<Uuid,_>("id"),"leave_type":r.get::<String,_>("leave_type"),"start_date":r.get::<NaiveDate,_>("start_date"),"end_date":r.get::<NaiveDate,_>("end_date"),"is_half_day":r.get::<bool,_>("is_half_day"),"total_days":r.get::<f64,_>("total_days"),"reason":r.get::<String,_>("reason"),"status":r.get::<String,_>("status"),"submitted_at":r.get::<DateTime<Utc>,_>("submitted_at"),"decision_comments":r.get::<Option<String>,_>("decision_comments")})).collect::<Vec<_>>()))
 }
 async fn cancel_leave(State(s): State<AppState>, u: User, Path(id): Path<Uuid>) -> ApiResult {
-    let mut tx = s.db.begin().await?;
+    let mut tx = s.shared.begin().await?;
     let r=sqlx::query("UPDATE leave_requests SET status='Cancelled' WHERE id=$1 AND user_id=$2 AND status='Pending' RETURNING leave_type_id,start_date,total_days").bind(id).bind(u.id).fetch_optional(&mut *tx).await?.ok_or_else(||ApiError::conflict("INVALID_STATE","Only your pending leave request can be cancelled."))?;
     sqlx::query("UPDATE leave_balances SET pending=GREATEST(0,pending-$4),updated_at=now() WHERE user_id=$1 AND leave_type_id=$2 AND year=$3").bind(u.id).bind(r.get::<Uuid,_>("leave_type_id")).bind(r.get::<NaiveDate,_>("start_date").year()).bind(r.get::<f64,_>("total_days")).execute(&mut *tx).await?;
     audit(
@@ -543,17 +739,17 @@ async fn leave_decision(
 ) -> ApiResult {
     let target = sqlx::query_scalar::<_, Uuid>("SELECT user_id FROM leave_requests WHERE id=$1")
         .bind(id)
-        .fetch_optional(&s.db)
+        .fetch_optional(&s.shared)
         .await?
         .ok_or_else(|| ApiError::not_found("Leave request not found."))?;
-    ensure_review_access(&s.db, &u, target).await?;
+    ensure_review_access(&s.shared, &u, target).await?;
     if target == u.id {
         return Err(ApiError::forbidden());
     }
     if !["Approved", "Rejected"].contains(&d.status.as_str()) {
         return Err(ApiError::bad("status must be Approved or Rejected."));
     }
-    let mut tx = s.db.begin().await?;
+    let mut tx = s.shared.begin().await?;
     let r=sqlx::query("UPDATE leave_requests SET status=$2,decided_at=now(),decided_by=$3,decision_comments=$4 WHERE id=$1 AND status='Pending' RETURNING user_id,leave_type_id,start_date,total_days").bind(id).bind(&d.status).bind(u.id).bind(&d.comments).fetch_optional(&mut *tx).await?.ok_or_else(||ApiError::conflict("INVALID_STATE","Only pending leave requests can be decided."))?;
     let owner: Uuid = r.get("user_id");
     let leave_type: Uuid = r.get("leave_type_id");
@@ -618,15 +814,15 @@ async fn toil_balance(State(s): State<AppState>, u: User) -> ApiResult {
         "SELECT COALESCE(SUM(hours),0)::float8 AS balance FROM toil_transactions WHERE user_id=$1",
     )
     .bind(u.id)
-    .fetch_one(&s.db)
+    .fetch_one(&s.shared)
     .await?;
-    let pending:f64=sqlx::query_scalar("SELECT COALESCE(SUM(hours),0)::float8 FROM toil_requests WHERE user_id=$1 AND status='Pending'").bind(u.id).fetch_one(&s.db).await?;
+    let pending:f64=sqlx::query_scalar("SELECT COALESCE(SUM(hours),0)::float8 FROM toil_requests WHERE user_id=$1 AND status='Pending'").bind(u.id).fetch_one(&s.shared).await?;
     Ok(ok(
         json!({"balance_hours":r.get::<f64,_>("balance"),"pending_hours":pending}),
     ))
 }
 async fn list_toil(State(s): State<AppState>, u: User) -> ApiResult {
-    let rows=sqlx::query("SELECT id,transaction_type,hours,reason,source_id,expires_at,created_at FROM toil_transactions WHERE user_id=$1 ORDER BY created_at DESC").bind(u.id).fetch_all(&s.db).await?;
+    let rows=sqlx::query("SELECT id,transaction_type,hours,reason,source_id,expires_at,created_at FROM toil_transactions WHERE user_id=$1 ORDER BY created_at DESC").bind(u.id).fetch_all(&s.shared).await?;
     Ok(ok(rows.into_iter().map(|r|json!({"id":r.get::<Uuid,_>("id"),"type":r.get::<String,_>("transaction_type"),"hours":r.get::<f64,_>("hours"),"reason":r.get::<String,_>("reason"),"source_id":r.get::<Option<Uuid>,_>("source_id"),"expires_at":r.get::<Option<DateTime<Utc>>,_>("expires_at"),"created_at":r.get::<DateTime<Utc>,_>("created_at")})).collect::<Vec<_>>()))
 }
 #[derive(Deserialize)]
@@ -646,7 +842,7 @@ async fn create_toil_request(
             "request_type must be Credit or Usage and hours must be positive.",
         ));
     }
-    let mut tx = s.db.begin().await?;
+    let mut tx = s.shared.begin().await?;
     if b.request_type == "Usage" {
         sqlx::query("SELECT id FROM users WHERE id=$1 FOR UPDATE")
             .bind(u.id)
@@ -705,18 +901,18 @@ async fn toil_decision(
     let row =
         sqlx::query("SELECT user_id,request_type,hours,reason FROM toil_requests WHERE id=$1")
             .bind(id)
-            .fetch_optional(&s.db)
+            .fetch_optional(&s.shared)
             .await?
             .ok_or_else(|| ApiError::not_found("TOIL request not found."))?;
     let owner: Uuid = row.get("user_id");
-    ensure_review_access(&s.db, &u, owner).await?;
+    ensure_review_access(&s.shared, &u, owner).await?;
     if owner == u.id {
         return Err(ApiError::forbidden());
     }
     if !["Approved", "Rejected"].contains(&d.status.as_str()) {
         return Err(ApiError::bad("status must be Approved or Rejected."));
     }
-    let mut tx = s.db.begin().await?;
+    let mut tx = s.shared.begin().await?;
     let req=sqlx::query("UPDATE toil_requests SET status=$2,decided_at=now(),decided_by=$3,decision_comments=$4 WHERE id=$1 AND status='Pending' RETURNING request_type,hours,reason,user_id").bind(id).bind(&d.status).bind(u.id).bind(&d.comments).fetch_optional(&mut *tx).await?.ok_or_else(||ApiError::conflict("INVALID_STATE","Only pending TOIL requests can be decided."))?;
     let kind: String = req.get("request_type");
     let hours: f64 = req.get("hours");
@@ -769,7 +965,7 @@ async fn toil_decision(
 }
 
 async fn remote_list(State(s): State<AppState>, u: User) -> ApiResult {
-    let rows=sqlx::query("SELECT id,start_date,end_date,location,arrangement,notes,status,submitted_at,decision_comments FROM remote_working WHERE user_id=$1 ORDER BY start_date DESC").bind(u.id).fetch_all(&s.db).await?;
+    let rows=sqlx::query("SELECT id,start_date,end_date,location,arrangement,notes,status,submitted_at,decision_comments FROM remote_working WHERE user_id=$1 ORDER BY start_date DESC").bind(u.id).fetch_all(&s.shared).await?;
     Ok(ok(rows.into_iter().map(|r|json!({"id":r.get::<Uuid,_>("id"),"start_date":r.get::<NaiveDate,_>("start_date"),"end_date":r.get::<NaiveDate,_>("end_date"),"location":r.get::<String,_>("location"),"arrangement":r.get::<String,_>("arrangement"),"notes":r.get::<String,_>("notes"),"status":r.get::<String,_>("status"),"submitted_at":r.get::<DateTime<Utc>,_>("submitted_at"),"decision_comments":r.get::<Option<String>,_>("decision_comments")})).collect::<Vec<_>>()))
 }
 #[derive(Deserialize)]
@@ -791,7 +987,7 @@ async fn create_remote(State(s): State<AppState>, u: User, Json(b): Json<RemoteB
             "arrangement must be Full day, Morning only, or Afternoon only.",
         ));
     }
-    let mut tx = s.db.begin().await?;
+    let mut tx = s.shared.begin().await?;
     let conflict:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM remote_working WHERE user_id=$1 AND status IN ('Pending','Approved') AND daterange(start_date,end_date,'[]') && daterange($2,$3,'[]'))").bind(u.id).bind(b.start_date).bind(end).fetch_one(&mut *tx).await?;
     if conflict {
         return Err(ApiError::conflict(
@@ -824,17 +1020,17 @@ async fn remote_decision(
 ) -> ApiResult {
     let owner = sqlx::query_scalar::<_, Uuid>("SELECT user_id FROM remote_working WHERE id=$1")
         .bind(id)
-        .fetch_optional(&s.db)
+        .fetch_optional(&s.shared)
         .await?
         .ok_or_else(|| ApiError::not_found("Remote work request not found."))?;
-    ensure_review_access(&s.db, &u, owner).await?;
+    ensure_review_access(&s.shared, &u, owner).await?;
     if owner == u.id {
         return Err(ApiError::forbidden());
     }
     if !["Approved", "Rejected"].contains(&d.status.as_str()) {
         return Err(ApiError::bad("status must be Approved or Rejected."));
     }
-    let mut tx = s.db.begin().await?;
+    let mut tx = s.shared.begin().await?;
     let r=sqlx::query("UPDATE remote_working SET status=$2,decided_at=now(),decided_by=$3,decision_comments=$4 WHERE id=$1 AND status='Pending' RETURNING user_id").bind(id).bind(&d.status).bind(u.id).bind(&d.comments).fetch_optional(&mut *tx).await?.ok_or_else(||ApiError::conflict("INVALID_STATE","Only pending remote work requests can be decided."))?;
     notify(
         &mut tx,
@@ -863,11 +1059,11 @@ async fn reports(State(s): State<AppState>, u: User, Query(q): Query<DateRange>)
         .unwrap_or_else(|| Utc::now().date_naive() - Duration::days(7));
     let end = q.end_date.unwrap_or_else(|| Utc::now().date_naive());
     let rows = if is_company_admin(&u.role) {
-        sqlx::query("SELECT u.id,u.full_name,COALESCE(SUM(CASE WHEN a.check_out IS NOT NULL THEN EXTRACT(EPOCH FROM(a.check_out-a.check_in))/3600 ELSE 0 END),0)::float8 gross_hours,COUNT(a.id)::int shifts FROM users u LEFT JOIN attendance a ON a.user_id=u.id AND a.check_in >= $1::date AND a.check_in < ($2::date+1) WHERE u.company_id=$3 GROUP BY u.id ORDER BY u.full_name").bind(start).bind(end).bind(u.company_id).fetch_all(&s.db).await?
+        sqlx::query("SELECT u.id,u.full_name,COALESCE(SUM(CASE WHEN a.check_out IS NOT NULL THEN EXTRACT(EPOCH FROM(a.check_out-a.check_in))/3600 ELSE 0 END),0)::float8 gross_hours,COUNT(a.id)::int shifts FROM users u LEFT JOIN attendance a ON a.user_id=u.id AND a.check_in >= $1::date AND a.check_in < ($2::date+1) WHERE u.company_id=$3 GROUP BY u.id ORDER BY u.full_name").bind(start).bind(end).bind(u.company_id).fetch_all(&s.shared).await?
     } else if u.role == "Manager" {
-        sqlx::query("SELECT u.id,u.full_name,COALESCE(SUM(CASE WHEN a.check_out IS NOT NULL THEN EXTRACT(EPOCH FROM(a.check_out-a.check_in))/3600 ELSE 0 END),0)::float8 gross_hours,COUNT(a.id)::int shifts FROM users u LEFT JOIN attendance a ON a.user_id=u.id AND a.check_in >= $1::date AND a.check_in < ($2::date+1) WHERE u.manager_id=$3 GROUP BY u.id ORDER BY u.full_name").bind(start).bind(end).bind(u.id).fetch_all(&s.db).await?
+        sqlx::query("SELECT u.id,u.full_name,COALESCE(SUM(CASE WHEN a.check_out IS NOT NULL THEN EXTRACT(EPOCH FROM(a.check_out-a.check_in))/3600 ELSE 0 END),0)::float8 gross_hours,COUNT(a.id)::int shifts FROM users u LEFT JOIN attendance a ON a.user_id=u.id AND a.check_in >= $1::date AND a.check_in < ($2::date+1) WHERE u.manager_id=$3 GROUP BY u.id ORDER BY u.full_name").bind(start).bind(end).bind(u.id).fetch_all(&s.shared).await?
     } else {
-        sqlx::query("SELECT u.id,u.full_name,COALESCE(SUM(CASE WHEN a.check_out IS NOT NULL THEN EXTRACT(EPOCH FROM(a.check_out-a.check_in))/3600 ELSE 0 END),0)::float8 gross_hours,COUNT(a.id)::int shifts FROM users u LEFT JOIN attendance a ON a.user_id=u.id AND a.check_in >= $1::date AND a.check_in < ($2::date+1) WHERE u.id=$3 GROUP BY u.id").bind(start).bind(end).bind(u.id).fetch_all(&s.db).await?
+        sqlx::query("SELECT u.id,u.full_name,COALESCE(SUM(CASE WHEN a.check_out IS NOT NULL THEN EXTRACT(EPOCH FROM(a.check_out-a.check_in))/3600 ELSE 0 END),0)::float8 gross_hours,COUNT(a.id)::int shifts FROM users u LEFT JOIN attendance a ON a.user_id=u.id AND a.check_in >= $1::date AND a.check_in < ($2::date+1) WHERE u.id=$3 GROUP BY u.id").bind(start).bind(end).bind(u.id).fetch_all(&s.shared).await?
     };
     Ok(ok(rows.into_iter().map(|r|json!({"user_id":r.get::<Uuid,_>("id"),"full_name":r.get::<String,_>("full_name"),"gross_hours":r.get::<f64,_>("gross_hours"),"shift_count":r.get::<i32,_>("shifts")})).collect::<Vec<_>>()))
 }
@@ -876,7 +1072,7 @@ async fn audit_logs(State(s): State<AppState>, u: User, Query(q): Query<AuditQue
         return Err(ApiError::forbidden());
     }
     let limit = q.limit.unwrap_or(50).clamp(1, 200);
-    let rows=sqlx::query("SELECT id,occurred_at,actor_id,entity_name,entity_id,action,old_values,new_values,reason FROM audit_logs WHERE company_id=$3 AND ($1::text IS NULL OR entity_name=$1) ORDER BY occurred_at DESC LIMIT $2").bind(q.entity_name).bind(limit).bind(u.company_id).fetch_all(&s.db).await?;
+    let rows=sqlx::query("SELECT id,occurred_at,actor_id,entity_name,entity_id,action,old_values,new_values,reason FROM audit_logs WHERE company_id=$3 AND ($1::text IS NULL OR entity_name=$1) ORDER BY occurred_at DESC LIMIT $2").bind(q.entity_name).bind(limit).bind(u.company_id).fetch_all(&s.shared).await?;
     Ok(ok(rows.into_iter().map(|r|json!({"id":r.get::<Uuid,_>("id"),"occurred_at":r.get::<DateTime<Utc>,_>("occurred_at"),"actor_id":r.get::<Option<Uuid>,_>("actor_id"),"entity_name":r.get::<String,_>("entity_name"),"entity_id":r.get::<Uuid,_>("entity_id"),"action":r.get::<String,_>("action"),"old_values":r.get::<Option<Value>,_>("old_values"),"new_values":r.get::<Option<Value>,_>("new_values"),"reason":r.get::<Option<String>,_>("reason")})).collect::<Vec<_>>()))
 }
 #[derive(Deserialize)]
@@ -885,7 +1081,7 @@ struct AuditQuery {
     limit: Option<i64>,
 }
 async fn notifications(State(s): State<AppState>, u: User) -> ApiResult {
-    let rows=sqlx::query("SELECT id,title,body,read_at,created_at FROM notifications WHERE user_id=$1 ORDER BY created_at DESC LIMIT 100").bind(u.id).fetch_all(&s.db).await?;
+    let rows=sqlx::query("SELECT id,title,body,read_at,created_at FROM notifications WHERE user_id=$1 ORDER BY created_at DESC LIMIT 100").bind(u.id).fetch_all(&s.shared).await?;
     Ok(ok(rows.into_iter().map(|r|json!({"id":r.get::<Uuid,_>("id"),"title":r.get::<String,_>("title"),"body":r.get::<String,_>("body"),"read_at":r.get::<Option<DateTime<Utc>>,_>("read_at"),"created_at":r.get::<DateTime<Utc>,_>("created_at")})).collect::<Vec<_>>()))
 }
 
@@ -910,29 +1106,29 @@ async fn approval_queue(State(s): State<AppState>, u: User) -> ApiResult {
     let mut toils = Vec::new();
     let mut remotes = Vec::new();
     if is_company_admin(&u.role) {
-        for r in sqlx::query(&tq).fetch_all(&s.db).await? {
+        for r in sqlx::query(&tq).fetch_all(&s.shared).await? {
             times.push(json!({"id":r.get::<Uuid,_>("id"),"user_id":r.get::<Uuid,_>("user_id"),"staff":r.get::<String,_>("full_name"),"period_start":r.get::<NaiveDate,_>("period_start"),"period_end":r.get::<NaiveDate,_>("period_end"),"hours":r.get::<f64,_>("total_net_hours")}))
         }
-        for r in sqlx::query(&lq).fetch_all(&s.db).await? {
+        for r in sqlx::query(&lq).fetch_all(&s.shared).await? {
             leaves.push(json!({"id":r.get::<Uuid,_>("id"),"user_id":r.get::<Uuid,_>("user_id"),"staff":r.get::<String,_>("full_name"),"leave_type":r.get::<String,_>("name"),"start_date":r.get::<NaiveDate,_>("start_date"),"end_date":r.get::<NaiveDate,_>("end_date"),"days":r.get::<f64,_>("total_days")}))
         }
-        for r in sqlx::query(&oq).fetch_all(&s.db).await? {
+        for r in sqlx::query(&oq).fetch_all(&s.shared).await? {
             toils.push(json!({"id":r.get::<Uuid,_>("id"),"user_id":r.get::<Uuid,_>("user_id"),"staff":r.get::<String,_>("full_name"),"request_type":r.get::<String,_>("request_type"),"hours":r.get::<f64,_>("hours"),"requested_date":r.get::<NaiveDate,_>("requested_date"),"reason":r.get::<String,_>("reason")}))
         }
-        for r in sqlx::query(&rq).fetch_all(&s.db).await? {
+        for r in sqlx::query(&rq).fetch_all(&s.shared).await? {
             remotes.push(json!({"id":r.get::<Uuid,_>("id"),"user_id":r.get::<Uuid,_>("user_id"),"staff":r.get::<String,_>("full_name"),"start_date":r.get::<NaiveDate,_>("start_date"),"end_date":r.get::<NaiveDate,_>("end_date"),"location":r.get::<String,_>("location"),"arrangement":r.get::<String,_>("arrangement")}))
         }
     } else {
-        for r in sqlx::query(&tq).bind(u.id).fetch_all(&s.db).await? {
+        for r in sqlx::query(&tq).bind(u.id).fetch_all(&s.shared).await? {
             times.push(json!({"id":r.get::<Uuid,_>("id"),"user_id":r.get::<Uuid,_>("user_id"),"staff":r.get::<String,_>("full_name"),"period_start":r.get::<NaiveDate,_>("period_start"),"period_end":r.get::<NaiveDate,_>("period_end"),"hours":r.get::<f64,_>("total_net_hours")}))
         }
-        for r in sqlx::query(&lq).bind(u.id).fetch_all(&s.db).await? {
+        for r in sqlx::query(&lq).bind(u.id).fetch_all(&s.shared).await? {
             leaves.push(json!({"id":r.get::<Uuid,_>("id"),"user_id":r.get::<Uuid,_>("user_id"),"staff":r.get::<String,_>("full_name"),"leave_type":r.get::<String,_>("name"),"start_date":r.get::<NaiveDate,_>("start_date"),"end_date":r.get::<NaiveDate,_>("end_date"),"days":r.get::<f64,_>("total_days")}))
         }
-        for r in sqlx::query(&oq).bind(u.id).fetch_all(&s.db).await? {
+        for r in sqlx::query(&oq).bind(u.id).fetch_all(&s.shared).await? {
             toils.push(json!({"id":r.get::<Uuid,_>("id"),"user_id":r.get::<Uuid,_>("user_id"),"staff":r.get::<String,_>("full_name"),"request_type":r.get::<String,_>("request_type"),"hours":r.get::<f64,_>("hours"),"requested_date":r.get::<NaiveDate,_>("requested_date"),"reason":r.get::<String,_>("reason")}))
         }
-        for r in sqlx::query(&rq).bind(u.id).fetch_all(&s.db).await? {
+        for r in sqlx::query(&rq).bind(u.id).fetch_all(&s.shared).await? {
             remotes.push(json!({"id":r.get::<Uuid,_>("id"),"user_id":r.get::<Uuid,_>("user_id"),"staff":r.get::<String,_>("full_name"),"start_date":r.get::<NaiveDate,_>("start_date"),"end_date":r.get::<NaiveDate,_>("end_date"),"location":r.get::<String,_>("location"),"arrangement":r.get::<String,_>("arrangement")}))
         }
     }
@@ -957,7 +1153,7 @@ async fn update_profile(
     if p.full_name.as_deref().is_some_and(|x| x.trim().is_empty()) {
         return Err(ApiError::bad("full_name cannot be blank."));
     }
-    let r=sqlx::query("UPDATE users SET full_name=COALESCE($2,full_name),job_title=COALESCE($3,job_title),department=COALESCE($4,department),phone=COALESCE($5,phone),timezone=COALESCE($6,timezone),updated_at=now() WHERE id=$1 RETURNING id,email,full_name,job_title,department,phone,timezone").bind(u.id).bind(p.full_name).bind(p.job_title).bind(p.department).bind(p.phone).bind(p.timezone).fetch_one(&s.db).await?;
+    let r=sqlx::query("UPDATE users SET full_name=COALESCE($2,full_name),job_title=COALESCE($3,job_title),department=COALESCE($4,department),phone=COALESCE($5,phone),timezone=COALESCE($6,timezone),updated_at=now() WHERE id=$1 RETURNING id,email,full_name,job_title,department,phone,timezone").bind(u.id).bind(p.full_name).bind(p.job_title).bind(p.department).bind(p.phone).bind(p.timezone).fetch_one(&s.shared).await?;
     Ok(ok(
         json!({"id":r.get::<Uuid,_>("id"),"email":r.get::<String,_>("email"),"full_name":r.get::<String,_>("full_name"),"job_title":r.get::<String,_>("job_title"),"department":r.get::<String,_>("department"),"phone":r.get::<Option<String>,_>("phone"),"timezone":r.get::<String,_>("timezone")}),
     ))
@@ -981,7 +1177,7 @@ async fn attendance_correction(
     if c.reason.trim().is_empty() {
         return Err(ApiError::bad("A correction reason is required."));
     }
-    let mut tx = s.db.begin().await?;
+    let mut tx = s.shared.begin().await?;
     let old = sqlx::query(
         "SELECT user_id,company_id,check_in,check_out FROM attendance WHERE id=$1 FOR UPDATE",
     )
@@ -1029,7 +1225,7 @@ async fn add_leave_attachment(
     }
     let owner = sqlx::query("SELECT user_id,company_id FROM leave_requests WHERE id=$1")
         .bind(id)
-        .fetch_optional(&s.db)
+        .fetch_optional(&s.shared)
         .await?
         .ok_or_else(|| ApiError::not_found("Leave request not found."))?;
     if owner.get::<Uuid, _>("company_id") != u.company_id
@@ -1037,7 +1233,7 @@ async fn add_leave_attachment(
     {
         return Err(ApiError::forbidden());
     }
-    let r=sqlx::query("INSERT INTO leave_attachments(company_id,leave_request_id,uploaded_by,object_key,file_name,content_type) VALUES($1,$2,$3,$4,$5,$6) RETURNING id,created_at").bind(u.company_id).bind(id).bind(u.id).bind(a.object_key).bind(a.file_name).bind(a.content_type).fetch_one(&s.db).await?;
+    let r=sqlx::query("INSERT INTO leave_attachments(company_id,leave_request_id,uploaded_by,object_key,file_name,content_type) VALUES($1,$2,$3,$4,$5,$6) RETURNING id,created_at").bind(u.company_id).bind(id).bind(u.id).bind(a.object_key).bind(a.file_name).bind(a.content_type).fetch_one(&s.shared).await?;
     Ok(ok(
         json!({"id":r.get::<Uuid,_>("id"),"created_at":r.get::<DateTime<Utc>,_>("created_at"),"storage":"external-object-reference"}),
     ))
@@ -1126,7 +1322,7 @@ struct CompanySignup {
 async fn company_signup(State(s): State<AppState>, Json(body): Json<CompanySignup>) -> ApiResult {
     let company_name = body.company_name.trim();
     let full_name = body.full_name.trim();
-    let email = body.email.trim().to_lowercase();
+    let email = normalize_email(&body.email);
     if company_name.len() < 2
         || full_name.is_empty()
         || !email.contains('@')
@@ -1136,6 +1332,10 @@ async fn company_signup(State(s): State<AppState>, Json(body): Json<CompanySignu
             "Enter a company name, full name, valid email, and password of at least 10 characters.",
         ));
     }
+    // global email uniqueness (D1)
+    let exists: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM login_directory WHERE email_normalized=$1)")
+        .bind(&email).fetch_one(&s.control).await.unwrap_or(false);
+    if exists { return Err(ApiError::conflict("EMAIL_IN_USE","An account with this email already exists.")); }
     let slug_base: String = company_name
         .to_lowercase()
         .chars()
@@ -1152,18 +1352,20 @@ async fn company_signup(State(s): State<AppState>, Json(body): Json<CompanySignu
     );
     let pw = hash(body.password, DEFAULT_COST).map_err(|e| ApiError::Internal(e.to_string()))?;
     let role: Uuid = sqlx::query_scalar("SELECT id FROM roles WHERE name='CompanyAdmin'")
-        .fetch_one(&s.db)
+        .fetch_one(&s.shared)
         .await?;
-    let mut tx = s.db.begin().await?;
+    let mut tx = s.shared.begin().await?;
     let company: Uuid = sqlx::query_scalar("INSERT INTO companies(name,slug,subscription_status,trial_ends_at) VALUES($1,$2,'trialing',now()+interval '14 days') RETURNING id")
         .bind(company_name).bind(slug).fetch_one(&mut *tx).await?;
     let admin: Uuid = sqlx::query_scalar("INSERT INTO users(company_id,role_id,email,password_hash,full_name,job_title) VALUES($1,$2,$3,$4,$5,'Company administrator') RETURNING id")
-        .bind(company).bind(role).bind(email).bind(pw).bind(full_name).fetch_one(&mut *tx).await?;
+        .bind(company).bind(role).bind(&email).bind(pw).bind(full_name).fetch_one(&mut *tx).await?;
     sqlx::query("INSERT INTO subscriptions(company_id,seat_count,status,trial_ends_at) VALUES($1,5,'trialing',now()+interval '14 days')")
         .bind(company).execute(&mut *tx).await?;
     sqlx::query("INSERT INTO company_settings(company_id,setting_key,setting_value,description) SELECT $1,setting_key,setting_value,description FROM company_settings WHERE company_id=(SELECT id FROM companies WHERE slug='daylight-demo') ON CONFLICT DO NOTHING")
         .bind(company).execute(&mut *tx).await?;
     tx.commit().await?;
+    let _ = sqlx::query("INSERT INTO tenant_db_configs(company_id,status) VALUES($1,'shared') ON CONFLICT(company_id) DO NOTHING").bind(company).execute(&s.control).await;
+    upsert_login_directory(&s.control, &email, company, admin, false).await?;
     Ok(ok(
         json!({"company_id":company,"admin_user_id":admin,"trial_ends_at":Utc::now()+Duration::days(14),"status":"trialing","seat_count":5}),
     ))
@@ -1191,7 +1393,7 @@ async fn issue_license(
         .filter(|d| *d > 0)
         .map(|days| Utc::now() + Duration::days(days));
     sqlx::query("INSERT INTO company_licenses(license_hash,seat_limit,expires_at,issued_by) VALUES(encode(digest($1,'sha256'),'hex'),$2,$3,$4)")
-        .bind(&key).bind(body.seat_limit).bind(expires).bind(actor.id).execute(&s.db).await?;
+        .bind(&key).bind(body.seat_limit).bind(expires).bind(actor.id).execute(&s.shared).await?;
     Ok(ok(
         json!({"license_key":key,"seat_limit":body.seat_limit,"expires_at":expires}),
     ))
@@ -1208,7 +1410,7 @@ async fn redeem_license(
     if !is_company_admin(&actor.role) {
         return Err(ApiError::forbidden());
     }
-    let mut tx = s.db.begin().await?;
+    let mut tx = s.shared.begin().await?;
     let row = sqlx::query("UPDATE company_licenses SET activated_company_id=$2,activated_at=COALESCE(activated_at,now()) WHERE license_hash=encode(digest($1,'sha256'),'hex') AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at>now()) AND (activated_company_id IS NULL OR activated_company_id=$2) RETURNING seat_limit,expires_at")
         .bind(body.license_key.trim()).bind(actor.company_id).fetch_optional(&mut *tx).await?.ok_or_else(||ApiError::not_found("License was not found, has expired, or is already assigned to another company."))?;
     let seats: i32 = row.get("seat_limit");
@@ -1241,9 +1443,9 @@ async fn create_checkout(State(s): State<AppState>, actor: User) -> ApiResult {
     let email: String = sqlx::query_scalar("SELECT email FROM users WHERE id=$1 AND company_id=$2")
         .bind(actor.id)
         .bind(actor.company_id)
-        .fetch_one(&s.db)
+        .fetch_one(&s.shared)
         .await?;
-    let seats: i32 = sqlx::query_scalar("SELECT COUNT(*)::int FROM users WHERE company_id=$1 AND role_id<>(SELECT id FROM roles WHERE name='PlatformOwner')").bind(actor.company_id).fetch_one(&s.db).await?;
+    let seats: i32 = sqlx::query_scalar("SELECT COUNT(*)::int FROM users WHERE company_id=$1 AND role_id<>(SELECT id FROM roles WHERE name='PlatformOwner')").bind(actor.company_id).fetch_one(&s.shared).await?;
     let response = reqwest::Client::new()
         .post("https://api.stripe.com/v1/checkout/sessions")
         .basic_auth(secret, Some(""))
@@ -1256,7 +1458,7 @@ async fn create_checkout(State(s): State<AppState>, actor: User) -> ApiResult {
             ("cancel_url", "https://localhost/billing/cancel".to_string()),
             ("client_reference_id", actor.company_id.to_string()),
             ("customer_email", email),
-            ("line_items[0][price]", price),
+            ("line_items[0][price]", price.clone()),
             ("line_items[0][quantity]", seats.max(1).to_string()),
             ("subscription_data[trial_period_days]", "14".to_string()),
         ])
@@ -1280,7 +1482,7 @@ async fn create_checkout(State(s): State<AppState>, actor: User) -> ApiResult {
     })?;
     let sid = data["id"].as_str().unwrap_or_default();
     sqlx::query("UPDATE subscriptions SET seat_count=$2,provider_price_id=$3,updated_at=now() WHERE company_id=$1")
-        .bind(actor.company_id).bind(seats.max(1)).bind(&price).execute(&s.db).await?;
+        .bind(actor.company_id).bind(seats.max(1)).bind(&price).execute(&s.shared).await?;
     Ok(ok(json!({"url":url,"session_id":sid})))
 }
 
@@ -1310,7 +1512,7 @@ async fn stripe_webhook(State(s): State<AppState>, headers: HeaderMap, body: Byt
         let Ok(bytes) = hex::decode(value) else {
             return false;
         };
-        let Ok(mut mac) = Hmac::<Sha256>::new_from_slice(secret.as_bytes()) else {
+        let Ok(mut mac) = <Hmac<Sha256> as Mac>::new_from_slice(secret.as_bytes()) else {
             return false;
         };
         mac.update(signed.as_bytes());
@@ -1326,7 +1528,7 @@ async fn stripe_webhook(State(s): State<AppState>, headers: HeaderMap, body: Byt
         .ok_or_else(|| ApiError::bad("Stripe event ID is missing."))?;
     let event_type = event["type"].as_str().unwrap_or_default();
     let object = &event["data"]["object"];
-    let mut tx = s.db.begin().await?;
+    let mut tx = s.shared.begin().await?;
     let inserted = sqlx::query(
         "INSERT INTO stripe_events(event_id) VALUES($1) ON CONFLICT DO NOTHING RETURNING event_id",
     )
@@ -1380,9 +1582,9 @@ async fn company_members(State(s): State<AppState>, actor: User) -> ApiResult {
         return Err(ApiError::forbidden());
     }
     let rows = if is_company_admin(&actor.role) {
-        sqlx::query("SELECT u.id,u.full_name,u.email,r.name AS role,u.manager_id FROM users u JOIN roles r ON r.id=u.role_id WHERE u.company_id=$1 AND r.name<>'PlatformOwner' ORDER BY u.full_name").bind(actor.company_id).fetch_all(&s.db).await?
+        sqlx::query("SELECT u.id,u.full_name,u.email,r.name AS role,u.manager_id FROM users u JOIN roles r ON r.id=u.role_id WHERE u.company_id=$1 AND r.name<>'PlatformOwner' ORDER BY u.full_name").bind(actor.company_id).fetch_all(&s.shared).await?
     } else {
-        sqlx::query("SELECT u.id,u.full_name,u.email,r.name AS role,u.manager_id FROM users u JOIN roles r ON r.id=u.role_id WHERE u.company_id=$1 AND u.manager_id=$2 ORDER BY u.full_name").bind(actor.company_id).bind(actor.id).fetch_all(&s.db).await?
+        sqlx::query("SELECT u.id,u.full_name,u.email,r.name AS role,u.manager_id FROM users u JOIN roles r ON r.id=u.role_id WHERE u.company_id=$1 AND u.manager_id=$2 ORDER BY u.full_name").bind(actor.company_id).bind(actor.id).fetch_all(&s.shared).await?
     };
     Ok(ok(rows.into_iter().map(|r|json!({"id":r.get::<Uuid,_>("id"),"full_name":r.get::<String,_>("full_name"),"email":r.get::<String,_>("email"),"role":r.get::<String,_>("role"),"manager_id":r.get::<Option<Uuid>,_>("manager_id")})).collect::<Vec<_>>()))
 }
@@ -1395,23 +1597,27 @@ async fn add_company_member(
         return Err(ApiError::forbidden());
     }
     let role_name = body.role.as_deref().unwrap_or("Staff");
+    let email = normalize_email(&body.email);
     if !matches!(role_name, "Staff" | "Manager")
         || body.full_name.trim().is_empty()
-        || !body.email.contains('@')
+        || !email.contains('@')
         || body.password.len() < 10
     {
         return Err(ApiError::bad("Provide a name, valid email, password of at least 10 characters, and role Staff or Manager."));
     }
+    let exists: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM login_directory WHERE email_normalized=$1)")
+        .bind(&email).fetch_one(&s.control).await.unwrap_or(false);
+    if exists { return Err(ApiError::conflict("EMAIL_IN_USE","An account with this email already exists.")); }
     if let Some(manager) = body.manager_id {
-        let valid: bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM users WHERE id=$1 AND company_id=$2 AND role_id=(SELECT id FROM roles WHERE name='Manager'))").bind(manager).bind(actor.company_id).fetch_one(&s.db).await?;
+        let valid: bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM users WHERE id=$1 AND company_id=$2 AND role_id=(SELECT id FROM roles WHERE name='Manager'))").bind(manager).bind(actor.company_id).fetch_one(&s.shared).await?;
         if !valid {
             return Err(ApiError::bad(
                 "manager_id must identify a manager in this company.",
             ));
         }
     }
-    let limit: i32=sqlx::query_scalar("SELECT COALESCE((SELECT seat_limit FROM company_licenses WHERE activated_company_id=$1 AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at>now())),(SELECT seat_count FROM subscriptions WHERE company_id=$1),5)").bind(actor.company_id).fetch_one(&s.db).await?;
-    let used: i32=sqlx::query_scalar("SELECT COUNT(*)::int FROM users WHERE company_id=$1 AND role_id<>(SELECT id FROM roles WHERE name='PlatformOwner')").bind(actor.company_id).fetch_one(&s.db).await?;
+    let limit: i32=sqlx::query_scalar("SELECT COALESCE((SELECT seat_limit FROM company_licenses WHERE activated_company_id=$1 AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at>now())),(SELECT seat_count FROM subscriptions WHERE company_id=$1),5)").bind(actor.company_id).fetch_one(&s.shared).await?;
+    let used: i32=sqlx::query_scalar("SELECT COUNT(*)::int FROM users WHERE company_id=$1 AND role_id<>(SELECT id FROM roles WHERE name='PlatformOwner')").bind(actor.company_id).fetch_one(&s.shared).await?;
     if used >= limit {
         return Err(ApiError::conflict(
             "SEAT_LIMIT_REACHED",
@@ -1420,12 +1626,13 @@ async fn add_company_member(
     }
     let role: Uuid = sqlx::query_scalar("SELECT id FROM roles WHERE name=$1")
         .bind(role_name)
-        .fetch_one(&s.db)
+        .fetch_one(&s.shared)
         .await?;
     let pw = hash(body.password, DEFAULT_COST).map_err(|e| ApiError::Internal(e.to_string()))?;
-    let id: Uuid=sqlx::query_scalar("INSERT INTO users(company_id,role_id,manager_id,email,password_hash,full_name) VALUES($1,$2,$3,$4,$5,$6) RETURNING id").bind(actor.company_id).bind(role).bind(body.manager_id).bind(body.email.trim().to_lowercase()).bind(pw).bind(body.full_name.trim()).fetch_one(&s.db).await?;
+    let id: Uuid=sqlx::query_scalar("INSERT INTO users(company_id,role_id,manager_id,email,password_hash,full_name) VALUES($1,$2,$3,$4,$5,$6) RETURNING id").bind(actor.company_id).bind(role).bind(body.manager_id).bind(&email).bind(pw).bind(body.full_name.trim()).fetch_one(&s.shared).await?;
+    upsert_login_directory(&s.control, &email, actor.company_id, id, false).await?;
     Ok(ok(
-        json!({"id":id,"full_name":body.full_name,"email":body.email,"role":role_name,"manager_id":body.manager_id}),
+        json!({"id":id,"full_name":body.full_name,"email":email,"role":role_name,"manager_id":body.manager_id}),
     ))
 }
 async fn company_summary(State(s): State<AppState>, actor: User) -> ApiResult {
@@ -1433,7 +1640,7 @@ async fn company_summary(State(s): State<AppState>, actor: User) -> ApiResult {
         return Err(ApiError::forbidden());
     }
     let r=sqlx::query("SELECT c.id,c.name,c.subscription_status,c.trial_ends_at,COALESCE(s.seat_count,(SELECT l.seat_limit FROM company_licenses l WHERE l.activated_company_id=c.id AND l.revoked_at IS NULL AND (l.expires_at IS NULL OR l.expires_at>now()) LIMIT 1),5) AS seat_limit,(SELECT COUNT(*)::int FROM users u WHERE u.company_id=c.id AND u.role_id<>(SELECT id FROM roles WHERE name='PlatformOwner')) AS seats_used FROM companies c LEFT JOIN subscriptions s ON s.company_id=c.id WHERE c.id=$1")
-        .bind(actor.company_id).fetch_one(&s.db).await?;
+        .bind(actor.company_id).fetch_one(&s.shared).await?;
     Ok(ok(
         json!({"id":r.get::<Uuid,_>("id"),"name":r.get::<String,_>("name"),"subscription_status":r.get::<String,_>("subscription_status"),"trial_ends_at":r.get::<Option<DateTime<Utc>>,_>("trial_ends_at"),"seat_limit":r.get::<i32,_>("seat_limit"),"seats_used":r.get::<i64,_>("seats_used")}),
     ))
@@ -1443,8 +1650,76 @@ async fn platform_companies(State(s): State<AppState>, actor: User) -> ApiResult
         return Err(ApiError::forbidden());
     }
     let rows=sqlx::query("SELECT c.id,c.name,c.slug,c.status,c.subscription_status,c.trial_ends_at,c.created_at,(SELECT COUNT(*)::int FROM users u WHERE u.company_id=c.id AND u.role_id<>(SELECT id FROM roles WHERE name='PlatformOwner')) AS seats_used FROM companies c ORDER BY c.created_at DESC")
-        .fetch_all(&s.db).await?;
+        .fetch_all(&s.shared).await?;
     Ok(ok(rows.into_iter().map(|r|json!({"id":r.get::<Uuid,_>("id"),"name":r.get::<String,_>("name"),"slug":r.get::<String,_>("slug"),"status":r.get::<String,_>("status"),"subscription_status":r.get::<String,_>("subscription_status"),"trial_ends_at":r.get::<Option<DateTime<Utc>>,_>("trial_ends_at"),"created_at":r.get::<DateTime<Utc>,_>("created_at"),"seats_used":r.get::<i32,_>("seats_used")})).collect::<Vec<_>>()))
+}
+
+#[derive(Deserialize)]
+struct TenantDbRequest {
+    database_url: String,
+}
+async fn get_company_database(State(s): State<AppState>, actor: User) -> ApiResult {
+    if !is_company_admin(&actor.role) {
+        return Err(ApiError::forbidden());
+    }
+    let row = sqlx::query("SELECT status,engine,display_host,display_database,display_username,last_tested_at,last_provisioned_at,last_migrated_at,cutover_at,last_error,updated_at FROM tenant_db_configs WHERE company_id=$1")
+        .bind(actor.company_id).fetch_optional(&s.control).await?;
+    if let Some(r) = row {
+        Ok(ok(json!({
+            "company_id": actor.company_id,
+            "mode": r.get::<String,_>("status"),
+            "engine": r.get::<String,_>("engine"),
+            "host": r.get::<Option<String>,_>("display_host"),
+            "database": r.get::<Option<String>,_>("display_database"),
+            "username": r.get::<Option<String>,_>("display_username"),
+            "last_tested_at": r.get::<Option<DateTime<Utc>>,_>("last_tested_at"),
+            "last_provisioned_at": r.get::<Option<DateTime<Utc>>,_>("last_provisioned_at"),
+            "last_migrated_at": r.get::<Option<DateTime<Utc>>,_>("last_migrated_at"),
+            "cutover_at": r.get::<Option<DateTime<Utc>>,_>("cutover_at"),
+            "last_error": r.get::<Option<String>,_>("last_error"),
+            "updated_at": r.get::<DateTime<Utc>,_>("updated_at"),
+            "external_supported": true,
+            "note": "External tenant DB is optional (Postgres only). Provision/migrate/cutover flow is not yet enabled in this build; companies remain on shared DB."
+        })))
+    } else {
+        Ok(ok(json!({"company_id":actor.company_id,"mode":"shared","engine":"postgres","external_supported":true,"note":"No external database configured."})))
+    }
+}
+async fn test_company_database(State(s): State<AppState>, actor: User, Json(body): Json<TenantDbRequest>) -> ApiResult {
+    if !is_company_admin(&actor.role) { return Err(ApiError::forbidden()); }
+    let url = body.database_url.trim();
+    if !(url.starts_with("postgres://") || url.starts_with("postgresql://")) {
+        return Err(ApiError::bad("Only Postgres database URLs are supported (postgres:// or postgresql://)."));
+    }
+    let pool = PgPoolOptions::new().max_connections(1).acquire_timeout(StdDuration::from_secs(5)).connect(url).await
+        .map_err(|e| ApiError::bad(format!("Could not connect to database: {}", e.to_string().chars().take(120).collect::<String>())))?;
+    let _ok: i32 = sqlx::query_scalar("SELECT 1").fetch_one(&pool).await.map_err(|_| ApiError::bad("Connected, but test query failed."))?;
+    let _ = sqlx::query("UPDATE tenant_db_configs SET last_tested_at=now(), last_error=NULL, updated_at=now() WHERE company_id=$1").bind(actor.company_id).execute(&s.control).await;
+    Ok(ok(json!({"ok":true,"message":"Connection successful."})))
+}
+async fn save_company_database(State(s): State<AppState>, actor: User, Json(body): Json<TenantDbRequest>) -> ApiResult {
+    if !is_company_admin(&actor.role) { return Err(ApiError::forbidden()); }
+    let url = body.database_url.trim();
+    if !(url.starts_with("postgres://") || url.starts_with("postgresql://")) {
+        return Err(ApiError::bad("Only Postgres database URLs are supported."));
+    }
+    // basic connectivity check before saving
+    let pool = PgPoolOptions::new().max_connections(1).acquire_timeout(StdDuration::from_secs(5)).connect(url).await
+        .map_err(|e| ApiError::bad(format!("Could not connect to database: {}", e.to_string().chars().take(120).collect::<String>())))?;
+    let _ok: i32 = sqlx::query_scalar("SELECT 1").fetch_one(&pool).await.map_err(|_| ApiError::bad("Connected, but test query failed."))?;
+    let enc = encrypt_url(&s.enc_key, url)?;
+    let (host, dbname, usern) = mask_db_url(url);
+    sqlx::query("INSERT INTO tenant_db_configs(company_id,engine,status,encrypted_database_url,display_host,display_database,display_username,last_tested_at,last_error,updated_at) VALUES($1,'postgres','pending',$2,$3,$4,$5,now(),NULL,now()) ON CONFLICT(company_id) DO UPDATE SET engine='postgres',status='pending',encrypted_database_url=EXCLUDED.encrypted_database_url,display_host=EXCLUDED.display_host,display_database=EXCLUDED.display_database,display_username=EXCLUDED.display_username,last_tested_at=now(),last_error=NULL,updated_at=now()")
+        .bind(actor.company_id).bind(enc).bind(host).bind(dbname).bind(usern).execute(&s.control).await?;
+    s.invalidate_tenant_pool(actor.company_id).await;
+    Ok(ok(json!({"saved":true,"mode":"pending","message":"Database URL saved (encrypted). Provisioning/migration/cutover is not yet enabled; company remains on shared database."})))
+}
+async fn delete_company_database(State(s): State<AppState>, actor: User) -> ApiResult {
+    if !is_company_admin(&actor.role) { return Err(ApiError::forbidden()); }
+    sqlx::query("INSERT INTO tenant_db_configs(company_id,engine,status,encrypted_database_url,display_host,display_database,display_username,last_error,updated_at) VALUES($1,'postgres','shared',NULL,NULL,NULL,NULL,NULL,now()) ON CONFLICT(company_id) DO UPDATE SET status='shared',encrypted_database_url=NULL,display_host=NULL,display_database=NULL,display_username=NULL,last_error=NULL,updated_at=now()")
+        .bind(actor.company_id).execute(&s.control).await?;
+    s.invalidate_tenant_pool(actor.company_id).await;
+    Ok(ok(json!({"removed":true,"mode":"shared","message":"External database configuration removed. Company uses shared database."})))
 }
 
 #[derive(Deserialize)]
@@ -1456,9 +1731,9 @@ async fn app_usage_state(State(s): State<AppState>, actor: User) -> ApiResult {
         "SELECT COALESCE((SELECT opted_in FROM app_tracking_consents WHERE user_id=$1),false)",
     )
     .bind(actor.id)
-    .fetch_one(&s.db)
+    .fetch_one(&s.shared)
     .await?;
-    let active: bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM attendance a WHERE a.user_id=$1 AND a.check_out IS NULL AND NOT EXISTS(SELECT 1 FROM breaks b WHERE b.attendance_id=a.id AND b.ended_at IS NULL))").bind(actor.id).fetch_one(&s.db).await?;
+    let active: bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM attendance a WHERE a.user_id=$1 AND a.check_out IS NULL AND NOT EXISTS(SELECT 1 FROM breaks b WHERE b.attendance_id=a.id AND b.ended_at IS NULL))").bind(actor.id).fetch_one(&s.shared).await?;
     Ok(ok(
         json!({"opted_in":opted,"on_shift":active,"tracking":opted&&active}),
     ))
@@ -1469,7 +1744,7 @@ async fn set_app_usage_consent(
     Json(body): Json<ConsentUpdate>,
 ) -> ApiResult {
     sqlx::query("INSERT INTO app_tracking_consents(user_id,company_id,opted_in) VALUES($1,$2,$3) ON CONFLICT(user_id) DO UPDATE SET opted_in=EXCLUDED.opted_in,updated_at=now()")
-        .bind(actor.id).bind(actor.company_id).bind(body.opted_in).execute(&s.db).await?;
+        .bind(actor.id).bind(actor.company_id).bind(body.opted_in).execute(&s.shared).await?;
     Ok(ok(json!({"opted_in":body.opted_in})))
 }
 #[derive(Deserialize)]
@@ -1495,12 +1770,12 @@ async fn record_app_usage(
             "Usage events require app/process names and a duration from 1 to 60 seconds.",
         ));
     }
-    let eligible: bool=sqlx::query_scalar("SELECT COALESCE((SELECT opted_in FROM app_tracking_consents WHERE user_id=$1),false) AND EXISTS(SELECT 1 FROM attendance a WHERE a.user_id=$1 AND a.check_out IS NULL AND NOT EXISTS(SELECT 1 FROM breaks b WHERE b.attendance_id=a.id AND b.ended_at IS NULL))").bind(actor.id).fetch_one(&s.db).await?;
+    let eligible: bool=sqlx::query_scalar("SELECT COALESCE((SELECT opted_in FROM app_tracking_consents WHERE user_id=$1),false) AND EXISTS(SELECT 1 FROM attendance a WHERE a.user_id=$1 AND a.check_out IS NULL AND NOT EXISTS(SELECT 1 FROM breaks b WHERE b.attendance_id=a.id AND b.ended_at IS NULL))").bind(actor.id).fetch_one(&s.shared).await?;
     if !eligible {
         return Err(ApiError::forbidden());
     }
     sqlx::query("INSERT INTO app_usage_events(company_id,user_id,app_name,process_name,started_at,duration_seconds) VALUES($1,$2,$3,$4,$5,$6)")
-        .bind(actor.company_id).bind(actor.id).bind(body.app_name.trim()).bind(body.process_name.trim()).bind(body.started_at).bind(body.duration_seconds).execute(&s.db).await?;
+        .bind(actor.company_id).bind(actor.id).bind(body.app_name.trim()).bind(body.process_name.trim()).bind(body.started_at).bind(body.duration_seconds).execute(&s.shared).await?;
     Ok(ok(json!({"recorded":true})))
 }
 #[derive(Deserialize)]
@@ -1516,10 +1791,10 @@ async fn app_usage_report(
 ) -> ApiResult {
     let owner = q.user_id.unwrap_or(actor.id);
     if owner != actor.id {
-        ensure_review_access(&s.db, &actor, owner).await?;
+        ensure_review_access(&s.shared, &actor, owner).await?;
     }
     let rows=sqlx::query("SELECT id,user_id,app_name,process_name,started_at,duration_seconds FROM app_usage_events WHERE company_id=$1 AND user_id=$2 AND ($3::date IS NULL OR started_at::date >= $3) AND ($4::date IS NULL OR started_at::date <= $4) ORDER BY started_at DESC LIMIT 2000")
-        .bind(actor.company_id).bind(owner).bind(q.from).bind(q.to).fetch_all(&s.db).await?;
+        .bind(actor.company_id).bind(owner).bind(q.from).bind(q.to).fetch_all(&s.shared).await?;
     Ok(ok(rows.into_iter().map(|r|json!({"id":r.get::<Uuid,_>("id"),"user_id":r.get::<Uuid,_>("user_id"),"app_name":r.get::<String,_>("app_name"),"process_name":r.get::<String,_>("process_name"),"started_at":r.get::<DateTime<Utc>,_>("started_at"),"duration_seconds":r.get::<i32,_>("duration_seconds")})).collect::<Vec<_>>()))
 }
 
@@ -1533,9 +1808,10 @@ async fn aggregate_and_expire_usage(db: &PgPool) -> Result<(), sqlx::Error> {
     tx.commit().await
 }
 
-async fn seed(db: &PgPool) -> Result<(), ApiError> {
+async fn seed(shared: &PgPool, control: &PgPool) -> Result<(), ApiError> {
+    let db = shared;
     let password = env::var("DEMO_PASSWORD").unwrap_or_else(|_| "DemoPass123!".into());
-    let ph = hash(password, DEFAULT_COST).map_err(|e| ApiError::Internal(e.to_string()))?;
+    let ph = hash(&password, DEFAULT_COST).map_err(|e| ApiError::Internal(e.to_string()))?;
     let manager_role: Uuid = sqlx::query_scalar("SELECT id FROM roles WHERE name='Manager'")
         .fetch_one(db)
         .await?;
@@ -1562,17 +1838,16 @@ async fn seed(db: &PgPool) -> Result<(), ApiError> {
     let admin_email =
         env::var("PLATFORM_OWNER_EMAIL").unwrap_or_else(|_| "owner@daylight.example".into());
     sqlx::query("INSERT INTO users(company_id,role_id,email,password_hash,full_name,job_title) VALUES($1,$2,$3,$4,'Daylight Platform Owner','Platform Owner') ON CONFLICT(email) DO UPDATE SET company_id=EXCLUDED.company_id,role_id=EXCLUDED.role_id,password_hash=EXCLUDED.password_hash")
-        .bind(demo_company).bind(owner_role).bind(admin_email).bind(admin_hash).execute(db).await?;
+        .bind(demo_company).bind(owner_role).bind(&admin_email).bind(admin_hash).execute(db).await?;
     let company_admin_hash =
         hash(&password, DEFAULT_COST).map_err(|e| ApiError::Internal(e.to_string()))?;
-    sqlx::query("INSERT INTO users(company_id,role_id,email,password_hash,full_name,job_title) VALUES($1,$2,'admin@daylight.example',$3,'Daylight Company Admin','Company administrator') ON CONFLICT(email) DO UPDATE SET company_id=EXCLUDED.company_id,role_id=EXCLUDED.role_id,password_hash=EXCLUDED.password_hash")
-        .bind(demo_company).bind(company_admin_role).bind(company_admin_hash).execute(db).await?;
-    for (name, role_id, email) in [
+    let admin_company_user: Uuid = sqlx::query_scalar("INSERT INTO users(company_id,role_id,email,password_hash,full_name,job_title) VALUES($1,$2,'admin@daylight.example',$3,'Daylight Company Admin','Company administrator') ON CONFLICT(email) DO UPDATE SET company_id=EXCLUDED.company_id,role_id=EXCLUDED.role_id,password_hash=EXCLUDED.password_hash RETURNING id")
+        .bind(demo_company).bind(company_admin_role).bind(company_admin_hash).fetch_one(db).await?;
+    for (name, _role_id, email) in [
         ("Sam Taylor", "Staff", "sam.taylor@daylight.example"),
         ("Riley Chen", "Staff", "riley.chen@daylight.example"),
     ] {
         let _=sqlx::query("INSERT INTO users(company_id,role_id,manager_id,email,password_hash,full_name,job_title,department,timezone) VALUES($1,$2,$3,$4,$5,$6,'Team member','Product & Design','Asia/Dhaka') ON CONFLICT(email) DO NOTHING").bind(demo_company).bind(staff_role).bind(manager).bind(email).bind(&ph).bind(name).execute(db).await?;
-        let _ = role_id;
     }
     let year = Utc::now().year();
     let types = sqlx::query("SELECT id,name FROM leave_types")
@@ -1598,9 +1873,14 @@ async fn seed(db: &PgPool) -> Result<(), ApiError> {
     if !has {
         sqlx::query("INSERT INTO toil_transactions(company_id,user_id,transaction_type,hours,reason,created_by) VALUES($1,$2,'Earned',8,'Approved additional hours',$2),($1,$2,'Used',-1.5,'Personal appointment',$2)").bind(demo_company).bind(staff).execute(db).await?;
     }
+    // sync control routing/directory (best-effort)
+    let _ = sqlx::query("INSERT INTO tenant_db_configs(company_id,status) SELECT id,'shared' FROM companies ON CONFLICT(company_id) DO NOTHING").execute(control).await;
+    let rows = sqlx::query("SELECT u.id,u.company_id,lower(u.email) as email,(r.name='PlatformOwner') as is_po FROM users u JOIN roles r ON r.id=u.role_id").fetch_all(db).await?;
+    for r in rows { let _ = upsert_login_directory(control, r.get::<String,_>("email").as_str(), r.get("company_id"), r.get("id"), r.get::<bool,_>("is_po")).await; }
     tracing::info!(
         demo_staff = "jordan.davis@daylight.example",
         demo_manager = "alex.morgan@daylight.example",
+        demo_admin = "admin@daylight.example",
         "seed accounts are ready"
     );
     Ok(())
@@ -1615,27 +1895,39 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .with_env_filter(env::var("RUST_LOG").unwrap_or_else(|_| "info".into()))
         .init();
     let database_url = env::var("DATABASE_URL")?;
-    let pool = PgPoolOptions::new()
+    let jwt_secret = env::var("JWT_SECRET").unwrap_or_else(|_| "insecure-local-development-secret-change-me".into());
+    let enc_key_raw = env::var("TENANT_DB_ENCRYPTION_KEY")
+        .map_err(|_| "TENANT_DB_ENCRYPTION_KEY is required (S1: encrypt tenant DB URLs at rest). Set it in .env/compose/deployment secrets.")?;
+    if enc_key_raw.trim().is_empty() {
+        return Err("TENANT_DB_ENCRYPTION_KEY must not be empty.".into());
+    }
+    let enc_key = derive_enc_key(&enc_key_raw)?;
+    let control = PgPoolOptions::new()
         .max_connections(15)
         .acquire_timeout(StdDuration::from_secs(10))
         .connect(&database_url)
         .await?;
-    sqlx::migrate!("./migrations").run(&pool).await?;
-    seed(&pool).await?;
-    let retention_pool = pool.clone();
+    // M1: shared/tenant schema in ./migrations, control-plane in ./migrations_control
+    TENANT_MIGRATOR.run(&control).await?;
+    CONTROL_MIGRATOR.run(&control).await?;
+    let shared = control.clone();
+    seed(&shared, &control).await?;
+    let retention_state_db = shared.clone();
     tokio::spawn(async move {
         let mut interval = tokio::time::interval(StdDuration::from_secs(24 * 60 * 60));
         loop {
             interval.tick().await;
-            if let Err(error) = aggregate_and_expire_usage(&retention_pool).await {
+            if let Err(error) = aggregate_and_expire_usage(&retention_state_db).await {
                 tracing::error!(error=%error, "app usage retention job failed");
             }
         }
     });
     let state = AppState {
-        db: pool,
-        jwt_secret: env::var("JWT_SECRET")
-            .unwrap_or_else(|_| "insecure-local-development-secret-change-me".into()),
+        control: control.clone(),
+        shared,
+        jwt_secret,
+        enc_key,
+        tenant_pools: Arc::new(RwLock::new(HashMap::new())),
     };
     let app = Router::new()
         .route("/health", get(health))
@@ -1647,6 +1939,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             get(company_members).post(add_company_member),
         )
         .route("/v1/company/summary", get(company_summary))
+        .route("/v1/company/database", get(get_company_database).put(save_company_database).delete(delete_company_database))
+        .route("/v1/company/database/test", post(test_company_database))
         .route("/v1/platform/companies", get(platform_companies))
         .route("/v1/licenses/issue", post(issue_license))
         .route("/v1/licenses/redeem", post(redeem_license))
@@ -1696,3 +1990,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     axum::serve(listener, app).await?;
     Ok(())
 }
+
+
+

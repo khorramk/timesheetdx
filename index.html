@@ -22,7 +22,7 @@
     @media(max-width:1060px){main{padding:0 24px 35px}.app{grid-template-columns:220px minmax(0,1fr)}.grid{grid-template-columns:minmax(0,1.35fr) minmax(270px,.9fr)}.attendance-body{gap:15px}.clock-time{font-size:36px}.metric{padding:15px}.metric-value{font-size:22px}}
     @media(max-width:800px){.app{grid-template-columns:1fr}aside{position:fixed;left:0;top:0;transform:translateX(-105%);width:250px;transition:.25s;box-shadow:10px 0 35px #1c271622}aside.open{transform:translateX(0)}.mobile-scrim.show{display:block;position:fixed;inset:0;background:#1b251b55;z-index:3}.menu-toggle{display:grid}.topbar{height:67px}.grid{grid-template-columns:1fr}.right-col{grid-template-columns:1fr 1fr;align-items:start}.activity-card{grid-column:1/-1}main{padding:0 20px 30px}}
     @media(max-width:560px){main{padding:0 14px 26px}.topbar{gap:9px}.today{display:none}.welcome{padding:23px 0 17px;align-items:start;gap:10px}.welcome h1{font-size:26px}.welcome p{font-size:11px;max-width:240px;line-height:1.5}.date-pill{font-size:0;padding:9px}.date-pill svg{width:17px}.metrics{gap:8px}.metric{padding:13px 11px}.metric-label{font-size:9px}.metric-icon{width:24px;height:24px}.metric-value{font-size:20px}.metric-foot{font-size:9px}.attendance-card{padding:18px 16px 15px}.attendance-body{grid-template-columns:1fr;gap:16px;padding:19px 0 15px}.clock-time{font-size:40px}.clock-visual{height:105px}.clock-meta{gap:11px;justify-content:space-between}.meta-item{font-size:9px;gap:5px}.meta-item strong{font-size:9px}.meta-icon{width:20px;height:20px}.right-col{grid-template-columns:1fr}.activity-card{grid-column:auto}.panel,.table-card,.activity-card,.balance-card{padding:17px 15px}.table th:nth-child(3),.table td:nth-child(3){display:none}.form-grid{grid-template-columns:1fr}.field.full{grid-column:auto}.crumb{font-size:10px}}
-  </style>
+  </style><link rel="stylesheet" href="electron/signout.css">
 </head>
 <body>
   <div class="app">
@@ -38,7 +38,7 @@
         <a href="#remote" data-section="remote"><svg viewBox="0 0 24 24"><path d="M3 5h18v12H3zM8 21h8M12 17v4M7 9l2 2-2 2M11 13h4"/></svg>Remote work</a>
         <a href="#reports" data-section="reports"><svg viewBox="0 0 24 24"><path d="M4 20V10M10 20V4M16 20v-7M22 20H2"/></svg>Reports</a>
       </nav>
-      <div class="aside-bottom"><div class="help-card"><strong>Need a hand?</strong><p>Find quick answers about timesheets, leave, and more.</p><a class="text-link" href="#help" id="helpLink">Visit help center ↗</a></div><div class="profile"><div class="avatar">JD</div><div><strong>Jordan Davis</strong><small>Product designer</small></div><span class="dots">•••</span></div></div>
+      <div class="aside-bottom"><div class="help-card"><strong>Need a hand?</strong><p>Find quick answers about timesheets, leave, and more.</p><a class="text-link" href="#help" id="helpLink">Visit help center ↗</a></div><button class="signout" type="button" data-signout><svg viewBox="0 0 24 24"><path d="M15 3h4a1 1 0 0 1 1 1v16a1 1 0 0 1-1 1h-4"/><path d="M10 17l5-5-5-5"/><path d="M15 12H3"/></svg>Sign out</button><div class="profile"><div class="avatar">JD</div><div><strong>Jordan Davis</strong><small>Product designer</small></div><span class="dots">•••</span></div></div>
     </aside>
     <div class="mobile-scrim" id="scrim"></div>
     <main id="overview">

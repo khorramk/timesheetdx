@@ -7,7 +7,17 @@
   };
   const show = (selector, text) => { const node=$(selector); if(node)node.textContent=text; };
   const routeFor = role => role === 'PlatformOwner' ? 'platform.html' : role === 'CompanyAdmin' || role === 'Administrator' ? 'company.html' : 'index.html';
+  const signOut = async event => {
+    event.preventDefault();
+    event.stopPropagation();
+    try {
+      if (window.daylight?.signout) { await window.daylight.signout(); return; }
+    } catch (error) { console.error('Sign out failed:', error); }
+    location.replace('login.html');
+  };
+  const wireSignOut = () => document.querySelectorAll('[data-signout]').forEach(button => button.addEventListener('click', signOut));
   const run = async () => {
+    wireSignOut();
     if (!window.daylight) return;
     const file = location.pathname.split(/[\\/]/).pop();
     if (file === 'login.html') {
@@ -62,11 +72,28 @@
           const rows=$('#memberRows');if(rows)rows.innerHTML=members.map(m=>`<tr><td>${escapeHtml(m.full_name)}</td><td>${escapeHtml(m.email)}</td><td>${escapeHtml(m.role)}</td></tr>`).join('')||'<tr><td colspan="3">No team members yet.</td></tr>';
         } catch(error) { show('#billingMessage',error.message); }
       };
+      const loadDbConfig=async()=>{
+        const msg=$('#dbMessage'); if(msg){msg.textContent=''; msg.className='muted';}
+        try{
+          const db=await window.daylight.request('/v1/company/database');
+          const mode=db.mode||'shared';
+          show('#dbMode',mode==='external_active'?'External (active)':mode==='pending'?'Configured (pending)':mode==='error'?'Error':mode==='disabled'?'Disabled':'Shared');
+          const parts=[]; if(db.host) parts.push(`host ${db.host}`); if(db.database) parts.push(`db ${db.database}`); if(db.username) parts.push(`user ${db.username}`);
+          const detail = parts.length ? `Masked connection: ${parts.join(' · ')}` : 'No external database configured. Using shared database.';
+          const extra=[]; if(db.last_tested_at) extra.push(`tested ${new Date(db.last_tested_at).toLocaleString()}`); if(db.last_error) extra.push(`last error: ${db.last_error}`);
+          show('#dbDetails', [detail].concat(extra).join(' · '));
+          if(db.note) show('#dbNote', db.note);
+        }catch(error){ show('#dbDetails','Could not load database configuration.'); if(msg){msg.textContent=error.message; msg.className='error';} }
+      };
       $('#checkoutButton')?.addEventListener('click',async()=>{try{await window.daylight.checkout();}catch(error){show('#billingMessage',error.message)} });
       $('#redeemForm')?.addEventListener('submit',async event=>{event.preventDefault();try{await window.daylight.request('/v1/licenses/redeem','POST',{license_key:$('#licenseKey').value.trim()});show('#billingMessage','License activated successfully.');loadCompany()}catch(error){show('#billingMessage',error.message)} });
       $('#showAddMember')?.addEventListener('click',()=>{const form=$('#memberForm');form.style.display=form.style.display==='none'?'grid':'none'});
       $('#memberForm')?.addEventListener('submit',async event=>{event.preventDefault();try{await window.daylight.request('/v1/company/members','POST',{full_name:$('#memberName').value.trim(),email:$('#memberEmail').value.trim(),password:$('#memberPassword').value,role:$('#memberRole').value});event.target.reset();show('#memberError','');loadCompany()}catch(error){show('#memberError',error.message)} });
-      await loadCompany();return;
+      $('#dbTestBtn')?.addEventListener('click',async()=>{const url=$('#dbUrl')?.value?.trim(); const msg=$('#dbMessage'); if(!url){ if(msg){msg.textContent='Enter a Postgres database URL to test.'; msg.className='error';} return; } if(msg){msg.textContent='Testing connection…'; msg.className='muted';} try{const r=await window.daylight.request('/v1/company/database/test','POST',{database_url:url}); if(msg){msg.textContent=r.message||'Connection successful.'; msg.className='success';} await loadDbConfig();}catch(error){ if(msg){msg.textContent=error.message; msg.className='error';} }});
+      $('#dbSaveBtn')?.addEventListener('click',async()=>{const input=$('#dbUrl'); const url=input?.value?.trim(); const msg=$('#dbMessage'); if(!url){ if(msg){msg.textContent='Enter a Postgres database URL to save.'; msg.className='error';} return; } if(msg){msg.textContent='Testing and saving (encrypted)…'; msg.className='muted';} try{const r=await window.daylight.request('/v1/company/database','PUT',{database_url:url}); if(input) input.value=''; if(msg){msg.textContent=r.message||'Saved.'; msg.className='success';} await loadDbConfig();}catch(error){ if(msg){msg.textContent=error.message; msg.className='error';} }});
+      $('#dbRemoveBtn')?.addEventListener('click',async()=>{const msg=$('#dbMessage'); if(!confirm('Remove external database configuration and use the shared database?')) return; if(msg){msg.textContent='Removing configuration…'; msg.className='muted';} try{const r=await window.daylight.request('/v1/company/database','DELETE'); if($('#dbUrl')) $('#dbUrl').value=''; if(msg){msg.textContent=r.message||'Configuration removed.'; msg.className='success';} await loadDbConfig();}catch(error){ if(msg){msg.textContent=error.message; msg.className='error';} }});
+      $('#dbRefreshBtn')?.addEventListener('click',loadDbConfig);
+      await Promise.all([loadCompany(), loadDbConfig()]);return;
     }
     if (file === 'platform.html') {
       show('#platformUser',session.full_name);
@@ -140,7 +167,6 @@
         for (const item of (result.notifications || []).slice(0, 3)) await window.daylight.notify(item.title, item.body);
       } catch (error) { console.warn(error); }
     }, true);
-    document.querySelectorAll('[data-signout]').forEach(button => button.addEventListener('click', () => window.daylight.signout()));
   };
   const escapeHtml = value => String(value ?? '').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
   if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', () => run().catch(error => console.error(error)));

@@ -2,10 +2,12 @@ services:
   db:
     image: postgres:16-alpine
     restart: unless-stopped
+    env_file:
+      - .env
     environment:
       POSTGRES_DB: ${POSTGRES_DB:-daylight}
       POSTGRES_USER: ${POSTGRES_USER:-daylight}
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-daylight-local-only}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
     volumes:
       - postgres_data:/var/lib/postgresql/data
     healthcheck:
@@ -13,6 +15,8 @@ services:
       interval: 5s
       timeout: 5s
       retries: 12
+    networks:
+      - timesheet-net
 
   api:
     build: .
@@ -20,20 +24,28 @@ services:
     depends_on:
       db:
         condition: service_healthy
+    env_file:
+      - .env
     environment:
-      DATABASE_URL: postgres://${POSTGRES_USER:-daylight}:${POSTGRES_PASSWORD:-daylight-local-only}@db:5432/${POSTGRES_DB:-daylight}
-      JWT_SECRET: ${JWT_SECRET:-replace-this-development-secret-before-deployment}
+      DATABASE_URL: postgres://${POSTGRES_USER:-daylight}:${POSTGRES_PASSWORD}@db:5432/${POSTGRES_DB:-daylight}
+      JWT_SECRET: ${JWT_SECRET}
+      TENANT_DB_ENCRYPTION_KEY: ${TENANT_DB_ENCRYPTION_KEY}
       API_BIND: 0.0.0.0:8000
-      DEMO_PASSWORD: ${DEMO_PASSWORD:-DemoPass123!}
-      PLATFORM_OWNER_EMAIL: ${PLATFORM_OWNER_EMAIL:-owner@daylight.example}
-      PLATFORM_OWNER_PASSWORD: ${PLATFORM_OWNER_PASSWORD:-DemoPass123!}
+      DEMO_PASSWORD: ${DEMO_PASSWORD}
+      PLATFORM_OWNER_EMAIL: ${PLATFORM_OWNER_EMAIL}
+      PLATFORM_OWNER_PASSWORD: ${PLATFORM_OWNER_PASSWORD}
       STRIPE_SECRET_KEY: ${STRIPE_SECRET_KEY:-}
       STRIPE_WEBHOOK_SECRET: ${STRIPE_WEBHOOK_SECRET:-}
       STRIPE_PRICE_ID: ${STRIPE_PRICE_ID:-}
       RUST_LOG: ${RUST_LOG:-info}
     ports:
       - "${API_PORT:-8000}:8000"
+    networks:
+      - timesheet-net
+
+networks:
+  timesheet-net:
+    driver: bridge
 
 volumes:
   postgres_data:
-

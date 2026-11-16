@@ -14,19 +14,21 @@ let quitting = false;
 let usageTimer;
 let currentUsage = null;
 
-function readToken() {
+async function readToken() {
   try {
-    if (safeStorage.isEncryptionAvailable() && fs.existsSync(tokenPath())) {
-      token = safeStorage.decryptString(fs.readFileSync(tokenPath()));
+    if (await safeStorage.isAsyncEncryptionAvailable() && fs.existsSync(tokenPath())) {
+      const decrypted = await safeStorage.decryptStringAsync(fs.readFileSync(tokenPath()));
+      token = decrypted.result;
+      if (decrypted.shouldReEncrypt) await saveToken(token);
     }
   } catch { token = null; }
 }
 
-function saveToken(value) {
+async function saveToken(value) {
   token = value || null;
   try {
     if (!token) { fs.rmSync(tokenPath(), { force: true }); return; }
-    if (safeStorage.isEncryptionAvailable()) fs.writeFileSync(tokenPath(), safeStorage.encryptString(token));
+    if (await safeStorage.isAsyncEncryptionAvailable()) fs.writeFileSync(tokenPath(), await safeStorage.encryptStringAsync(token));
   } catch (error) { console.error('Could not persist the encrypted session:', error.message); }
 }
 
@@ -37,7 +39,7 @@ async function api(pathname, method = 'GET', body) {
     ...(body === undefined ? {} : { body: JSON.stringify(body) })
   });
   const result = await response.json().catch(() => ({}));
-  if (!response.ok || result.success === false) throw new Error(result.error?.message || `Request failed (${response.status})`);
+  if (!response.ok || result.success === false) throw new Error(result.error?.message || `Request failed (${response.status}) for ${method} ${pathname}`);
   return result.data;
 }
 
@@ -67,7 +69,7 @@ function createTray() {
     { label: 'Check in', click: () => api('/v1/attendance/check-in', 'POST', {}).then(() => notify('Checked in', 'Your shift has started.')).catch(e => notify('Could not check in', e.message)) },
     { label: 'Check out', click: () => api('/v1/attendance/check-out', 'POST', {}).then(() => notify('Checked out', 'Your shift has ended.')).catch(e => notify('Could not check out', e.message)) },
     { type: 'separator' },
-    { label: 'Sign out', click: () => { saveToken(null); windowRef?.loadFile(path.join(__dirname, '..', 'login.html')); windowRef?.show(); } },
+    { label: 'Sign out', click: async () => { await saveToken(null); windowRef?.loadFile(path.join(__dirname, '..', 'login.html')); windowRef?.show(); } },
     { label: 'Exit', click: () => { quitting = true; app.quit(); } }
   ]));
   tray.on('double-click', () => { windowRef?.show(); windowRef?.focus(); });
@@ -80,15 +82,15 @@ function notify(title, body) {
 ipcMain.handle('daylight:request', (_event, pathname, method, body) => api(pathname, method, body));
 ipcMain.handle('daylight:login', async (_event, credentials) => {
   const result = await api('/v1/auth/login', 'POST', credentials);
-  saveToken(result.access_token);
+  await saveToken(result.access_token);
   return result;
 });
 ipcMain.handle('daylight:signup', (_event, data) => api('/v1/companies/signup', 'POST', data));
-ipcMain.handle('daylight:signout', () => { saveToken(null); windowRef?.loadFile(path.join(__dirname, '..', 'login.html')); });
+ipcMain.handle('daylight:signout', async () => { await saveToken(null); windowRef?.loadFile(path.join(__dirname, '..', 'login.html')); });
 ipcMain.handle('daylight:notify', (_event, title, body) => notify(title, body));
 ipcMain.handle('daylight:session', async () => {
   if (!token) return null;
-  try { return await api('/v1/auth/me'); } catch { saveToken(null); return null; }
+  try { return await api('/v1/auth/me'); } catch { await saveToken(null); return null; }
 });
 ipcMain.handle('daylight:checkout', async () => {
   const result = await api('/v1/billing/checkout', 'POST', {});
@@ -146,9 +148,9 @@ async function startUsageAgent() {
   sample().catch(error => console.warn(error));
 }
 
-app.whenReady().then(() => {
+app.whenReady().then(async () => {
   app.setAppUserModelId('com.daylight.staffworkspace');
-  readToken();
+  await readToken();
   createWindow();
   createTray();
   startUsageAgent().catch(error => console.warn(error));
