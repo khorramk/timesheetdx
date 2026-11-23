@@ -38,10 +38,35 @@ services:
       STRIPE_WEBHOOK_SECRET: ${STRIPE_WEBHOOK_SECRET:-}
       STRIPE_PRICE_ID: ${STRIPE_PRICE_ID:-}
       RUST_LOG: ${RUST_LOG:-info}
-    ports:
-      - "${API_PORT:-8000}:8000"
     networks:
       - timesheet-net
+
+  nginx:
+    image: nginx:1.27-alpine
+    restart: unless-stopped
+    depends_on:
+      - api
+    command: /bin/sh -c 'while :; do sleep 12h; nginx -s reload; done & exec nginx -g "daemon off;"'
+    environment:
+      DOMAIN: ${DOMAIN:?Set DOMAIN to the public DNS name for this server}
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./nginx/default.conf.template:/etc/nginx/templates/default.conf.template:ro
+      - certbot_www:/var/www/certbot:ro
+      - letsencrypt:/etc/letsencrypt:ro
+    networks:
+      - timesheet-net
+
+  certbot:
+    image: certbot/certbot:latest
+    restart: unless-stopped
+    volumes:
+      - certbot_www:/var/www/certbot
+      - letsencrypt:/etc/letsencrypt
+    entrypoint: /bin/sh
+    command: -c 'trap exit TERM; while :; do certbot renew --webroot -w /var/www/certbot; sleep 12h & wait $${!}; done'
 
 networks:
   timesheet-net:
@@ -49,3 +74,5 @@ networks:
 
 volumes:
   postgres_data:
+  certbot_www:
+  letsencrypt:

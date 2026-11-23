@@ -65,3 +65,17 @@ The HTML files remain directly openable for visual reference. In the Electron cl
 Compose environment variables are listed in `.env.example`. Defaults are for local development only. Stripe uses `STRIPE_SECRET_KEY`, `STRIPE_WEBHOOK_SECRET`, and `STRIPE_PRICE_ID`. Configure the webhook endpoint as `POST /v1/billing/stripe-webhook` and subscribe it to Checkout completion and subscription lifecycle events.
 
 The MAUI files are retained temporarily as migration history. Do not use Android, demo passwords, default Compose secrets, or permissive development CORS in a production deployment. The current app-usage agent and Electron signing/auto-update are Windows-client features; production rollout still needs signed installer distribution and organization-specific privacy/legal review.
+# Docker HTTPS for the API
+
+The Compose stack exposes the API through Nginx on ports 80 and 443. The API container is only reachable on the Docker network. Nginx proxies all paths to the API and redirects HTTP traffic to HTTPS, apart from the ACME challenge path used for certificate renewal.
+
+Set `DOMAIN` in `.env` to a DNS name that points to this server, and make sure inbound TCP ports 80 and 443 are open. Obtain the initial Let's Encrypt certificate before starting Nginx:
+
+```sh
+docker compose run --rm --entrypoint certbot -p 80:80 certbot certonly \
+  --standalone --email you@example.com --agree-tos --no-eff-email \
+  -d "$DOMAIN"
+docker compose up -d
+```
+
+The Certbot container checks for renewal twice daily. Nginx reloads its configuration every 12 hours so renewed certificates are picked up. Keep the `letsencrypt` and `certbot_www` Docker volumes when updating the stack.
