@@ -27,8 +27,8 @@ use tokio::sync::RwLock;
 use tower_http::{cors::CorsLayer, trace::TraceLayer};
 use uuid::Uuid;
 
-static CONTROL_MIGRATOR: Migrator = sqlx::migrate!("./migrations_control");
-static TENANT_MIGRATOR: Migrator = sqlx::migrate!("./migrations");
+static mut CONTROL_MIGRATOR: Migrator = sqlx::migrate!("./migrations_control");
+static mut TENANT_MIGRATOR: Migrator = sqlx::migrate!("./migrations");
 
 #[derive(Clone)]
 struct AppState {
@@ -1908,12 +1908,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .connect(&database_url)
         .await?;
     // M1: shared/tenant schema in ./migrations, control-plane in ./migrations_control
-    let mut tenant_migrator = TENANT_MIGRATOR.clone();
-    tenant_migrator.set_table_name("_sqlx_migrations_tenant").unwrap();
-    tenant_migrator.run(&control).await?;
-    let mut control_migrator = CONTROL_MIGRATOR.clone();
-    control_migrator.set_table_name("_sqlx_migrations_control").unwrap();
-    control_migrator.run(&control).await?;
+    unsafe {
+        TENANT_MIGRATOR.set_table_name("_sqlx_migrations_tenant").unwrap();
+        TENANT_MIGRATOR.run(&control).await?;
+        CONTROL_MIGRATOR.set_table_name("_sqlx_migrations_control").unwrap();
+        CONTROL_MIGRATOR.run(&control).await?;
+    }
     let shared = control.clone();
     seed(&shared, &control).await?;
     let retention_state_db = shared.clone();
