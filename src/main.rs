@@ -1909,9 +1909,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .await?;
     // M1: shared/tenant schema in ./migrations, control-plane in ./migrations_control
     unsafe {
-        TENANT_MIGRATOR.set_table_name("_sqlx_migrations_tenant").unwrap();
+        TENANT_MIGRATOR.table_name = "_sqlx_migrations_tenant".to_string();
         TENANT_MIGRATOR.run(&control).await?;
-        CONTROL_MIGRATOR.set_table_name("_sqlx_migrations_control").unwrap();
+        CONTROL_MIGRATOR.table_name = "_sqlx_migrations_control".to_string();
         CONTROL_MIGRATOR.run(&control).await?;
     }
     let shared = control.clone();
