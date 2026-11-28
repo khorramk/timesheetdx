@@ -1,4 +1,4 @@
-﻿use aes_gcm::{
+use aes_gcm::{
     aead::Aead,
     Aes256Gcm, KeyInit, Nonce,
 };
@@ -27,8 +27,8 @@ use tokio::sync::RwLock;
 use tower_http::{cors::CorsLayer, trace::TraceLayer};
 use uuid::Uuid;
 
-static mut CONTROL_MIGRATOR: Migrator = sqlx::migrate!("./migrations_control");
-static mut TENANT_MIGRATOR: Migrator = sqlx::migrate!("./migrations");
+static CONTROL_MIGRATOR: Migrator = sqlx::migrate!("./migrations_control");
+static TENANT_MIGRATOR: Migrator = sqlx::migrate!("./migrations");
 
 #[derive(Clone)]
 struct AppState {
@@ -1907,13 +1907,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .acquire_timeout(StdDuration::from_secs(10))
         .connect(&database_url)
         .await?;
-    // M1: shared/tenant schema in ./migrations, control-plane in ./migrations_control
-    unsafe {
-        TENANT_MIGRATOR.table_name = "_sqlx_migrations_tenant".to_string();
-        TENANT_MIGRATOR.run(&control).await?;
-        CONTROL_MIGRATOR.table_name = "_sqlx_migrations_control".to_string();
-        CONTROL_MIGRATOR.run(&control).await?;
-    }
+    // Single-DB deployment: both tenant and control-plane tables live in the same DB.
+    // TENANT_MIGRATOR covers ./migrations (includes 0003_control.sql with login_directory
+    // and tenant_db_configs). CONTROL_MIGRATOR (./migrations_control) is reserved for
+    // future multi-DB deployments where the control plane has its own dedicated database.
+    TENANT_MIGRATOR.run(&control).await?;
     let shared = control.clone();
     seed(&shared, &control).await?;
     let retention_state_db = shared.clone();
