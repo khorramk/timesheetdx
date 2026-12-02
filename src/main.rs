@@ -1829,8 +1829,14 @@ async fn seed(shared: &PgPool, control: &PgPool) -> Result<(), ApiError> {
         sqlx::query_scalar("SELECT id FROM companies WHERE slug='daylight-demo'")
             .fetch_one(db)
             .await?;
+    let beta_company: Uuid =
+        sqlx::query_scalar("INSERT INTO companies(name,slug,subscription_status,status) VALUES($1,$2,'licensed','active') RETURNING id")
+            .bind("HMSG Beta").bind("hmsg-beta").fetch_one(db).await?;
+    sqlx::query("INSERT INTO subscriptions(company_id,seat_count,status) VALUES($1,100,'active') ON CONFLICT(company_id) DO UPDATE SET seat_count=EXCLUDED.seat_count,status='active',updated_at=now()")
+        .bind(beta_company).execute(db).await?;
     let manager=sqlx::query("INSERT INTO users(company_id,role_id,email,password_hash,full_name,job_title,department,timezone) VALUES($1,$2,'alex.morgan@daylight.example',$3,'Alex Morgan','Team manager','Product & Design','Asia/Dhaka') ON CONFLICT(email) DO UPDATE SET company_id=EXCLUDED.company_id,full_name=EXCLUDED.full_name RETURNING id").bind(demo_company).bind(manager_role).bind(&ph).fetch_one(db).await?.get::<Uuid,_>("id");
     let staff=sqlx::query("INSERT INTO users(company_id,role_id,manager_id,email,password_hash,full_name,job_title,department,phone,timezone) VALUES($1,$2,$3,'jordan.davis@daylight.example',$4,'Jordan Davis','Product designer','Product & Design','+1 (555) 014-8290','Asia/Dhaka') ON CONFLICT(email) DO UPDATE SET company_id=EXCLUDED.company_id,manager_id=EXCLUDED.manager_id,full_name=EXCLUDED.full_name RETURNING id").bind(demo_company).bind(staff_role).bind(manager).bind(&ph).fetch_one(db).await?.get::<Uuid,_>("id");
+    sqlx::query("INSERT INTO users(company_id,role_id,email,password_hash,full_name,job_title) VALUES($1,$2,$3,$4,'HMSG Beta Tester','Beta tester') ON CONFLICT(email) DO UPDATE SET company_id=EXCLUDED.company_id,role_id=EXCLUDED.role_id,password_hash=EXCLUDED.password_hash").bind(beta_company).bind(company_admin_role).bind("info@thehmsg.com").bind(&ph).execute(db).await?;
     let admin_password =
         env::var("PLATFORM_OWNER_PASSWORD").unwrap_or_else(|_| "DemoPass123!".into());
     let admin_hash =
