@@ -1642,7 +1642,7 @@ async fn company_summary(State(s): State<AppState>, actor: User) -> ApiResult {
     let r=sqlx::query("SELECT c.id,c.name,c.subscription_status,c.trial_ends_at,COALESCE(s.seat_count,(SELECT l.seat_limit FROM company_licenses l WHERE l.activated_company_id=c.id AND l.revoked_at IS NULL AND (l.expires_at IS NULL OR l.expires_at>now()) LIMIT 1),5) AS seat_limit,(SELECT COUNT(*)::int FROM users u WHERE u.company_id=c.id AND u.role_id<>(SELECT id FROM roles WHERE name='PlatformOwner')) AS seats_used FROM companies c LEFT JOIN subscriptions s ON s.company_id=c.id WHERE c.id=$1")
         .bind(actor.company_id).fetch_one(&s.shared).await?;
     Ok(ok(
-        json!({"id":r.get::<Uuid,_>("id"),"name":r.get::<String,_>("name"),"subscription_status":r.get::<String,_>("subscription_status"),"trial_ends_at":r.get::<Option<DateTime<Utc>>,_>("trial_ends_at"),"seat_limit":r.get::<i32,_>("seat_limit"),"seats_used":r.get::<i64,_>("seats_used")}),
+        json!({"id":r.get::<Uuid,_>("id"),"name":r.get::<String,_>("name"),"subscription_status":r.get::<String,_>("subscription_status"),"trial_ends_at":r.get::<Option<DateTime<Utc>>,_>("trial_ends_at"),"seat_limit":r.get::<i32,_>("seat_limit"),"seats_used":r.get::<i32,_>("seats_used")}),
     ))
 }
 async fn platform_companies(State(s): State<AppState>, actor: User) -> ApiResult {

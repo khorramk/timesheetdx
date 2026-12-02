@@ -1,36 +1,29 @@
-const { app, BrowserWindow, Tray, Menu, ipcMain, Notification, shell, safeStorage, nativeImage } = require('electron');
+const { app, BrowserWindow, Tray, Menu, ipcMain, Notification, shell, nativeImage } = require('electron');
 const path = require('node:path');
-const fs = require('node:fs');
 const { execFile } = require('node:child_process');
 const { promisify } = require('node:util');
 const execFileAsync = promisify(execFile);
+const tokenStore = require('./tokenStore.cjs');
 
-const API = process.env.DAYLIGHT_API_URL || 'http://localhost:8000';
-const tokenPath = () => path.join(app.getPath('userData'), 'session.bin');
+const API = process.env.DAYLIGHT_API_URL || 'https://bettergiving.xyz';
+
+// Keep user data (encrypted session token, etc.) on a local, non-synced path.
+// OneDrive-synced folders can lock files and break safeStorage persistence.
+try {
+  const localData = process.env.LOCALAPPDATA || path.join(process.env.USERPROFILE || '', 'AppData', 'Local');
+  const base = path.join(localData, 'Daylight');
+  app.setPath('userData', base);
+  app.setPath('cache', path.join(base, 'Cache'));
+} catch (error) {
+  console.error('Could not redirect userData path:', error.message);
+}
+tokenStore.setTokenPath(app.getPath('userData'));
 let token = null;
 let windowRef;
 let tray;
 let quitting = false;
 let usageTimer;
 let currentUsage = null;
-
-async function readToken() {
-  try {
-    if (await safeStorage.isAsyncEncryptionAvailable() && fs.existsSync(tokenPath())) {
-      const decrypted = await safeStorage.decryptStringAsync(fs.readFileSync(tokenPath()));
-      token = decrypted.result;
-      if (decrypted.shouldReEncrypt) await saveToken(token);
-    }
-  } catch { token = null; }
-}
-
-async function saveToken(value) {
-  token = value || null;
-  try {
-    if (!token) { fs.rmSync(tokenPath(), { force: true }); return; }
-    if (await safeStorage.isAsyncEncryptionAvailable()) fs.writeFileSync(tokenPath(), await safeStorage.encryptStringAsync(token));
-  } catch (error) { console.error('Could not persist the encrypted session:', error.message); }
-}
 
 async function api(pathname, method = 'GET', body) {
   const response = await fetch(new URL(pathname, API), {
@@ -69,7 +62,7 @@ function createTray() {
     { label: 'Check in', click: () => api('/v1/attendance/check-in', 'POST', {}).then(() => notify('Checked in', 'Your shift has started.')).catch(e => notify('Could not check in', e.message)) },
     { label: 'Check out', click: () => api('/v1/attendance/check-out', 'POST', {}).then(() => notify('Checked out', 'Your shift has ended.')).catch(e => notify('Could not check out', e.message)) },
     { type: 'separator' },
-    { label: 'Sign out', click: async () => { await saveToken(null); windowRef?.loadFile(path.join(__dirname, '..', 'login.html')); windowRef?.show(); } },
+    { label: 'Sign out', click: async () => { await tokenStore.clearToken(); token = null; windowRef?.loadFile(path.join(__dirname, '..', 'login.html')); windowRef?.show(); } },
     { label: 'Exit', click: () => { quitting = true; app.quit(); } }
   ]));
   tray.on('double-click', () => { windowRef?.show(); windowRef?.focus(); });
@@ -82,15 +75,16 @@ function notify(title, body) {
 ipcMain.handle('daylight:request', (_event, pathname, method, body) => api(pathname, method, body));
 ipcMain.handle('daylight:login', async (_event, credentials) => {
   const result = await api('/v1/auth/login', 'POST', credentials);
-  await saveToken(result.access_token);
+  await tokenStore.saveToken(result.access_token);
+  token = result.access_token;
   return result;
 });
 ipcMain.handle('daylight:signup', (_event, data) => api('/v1/companies/signup', 'POST', data));
-ipcMain.handle('daylight:signout', async () => { await saveToken(null); windowRef?.loadFile(path.join(__dirname, '..', 'login.html')); });
+ipcMain.handle('daylight:signout', async () => { await tokenStore.clearToken(); token = null; windowRef?.loadFile(path.join(__dirname, '..', 'login.html')); });
 ipcMain.handle('daylight:notify', (_event, title, body) => notify(title, body));
 ipcMain.handle('daylight:session', async () => {
   if (!token) return null;
-  try { return await api('/v1/auth/me'); } catch { await saveToken(null); return null; }
+  try { return await api('/v1/auth/me'); } catch { await tokenStore.clearToken(); token = null; return null; }
 });
 ipcMain.handle('daylight:checkout', async () => {
   const result = await api('/v1/billing/checkout', 'POST', {});
@@ -150,7 +144,7 @@ async function startUsageAgent() {
 
 app.whenReady().then(async () => {
   app.setAppUserModelId('com.daylight.staffworkspace');
-  await readToken();
+  token = await tokenStore.readToken();
   createWindow();
   createTray();
   startUsageAgent().catch(error => console.warn(error));
